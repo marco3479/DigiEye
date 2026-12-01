@@ -1,0 +1,42 @@
+{
+  "name": "digieye",
+  "version": "1.0.6",
+  "main": "index.ts",
+  "scripts": {
+    "test": "node --test scripts/*.test.cjs scripts/*.test.mjs",
+    "typecheck": "tsc --noEmit",
+    "android:prebuild": "tsc plugins/withDigiEyeConfig.ts --outDir plugins --esModuleInterop --moduleResolution node --target ES2020 --module commonjs --skipLibCheck && expo prebuild --platform android --no-install",
+    "start": "expo start",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "web": "expo start --web",
+    "test:voice": "bash scripts/voice/run.sh",
+    "test:voice:repeat": "python3 scripts/voice/repeat.py"
+  },
+  "dependencies": {
+    "@expo/vector-icons": "^15.1.1",
+    "expo": "~55.0.0",
+    "expo-asset": "~55.0.20",
+    "expo-audio": "~55.0.0",
+    "expo-constants": "~55.0.0",
+    "expo-file-system": "~55.0.0",
+    "expo-font": "~55.0.8",
+    "expo-modules-core": "~55.0.0",
+    "expo-status-bar": "~55.0.0",
+    "expo-system-ui": "~55.0.22",
+    "react": "19.2.0",
+    "react-native": "^0.83.10",
+    "react-native-safe-area-context": "~5.6.2",
+    "react-native-webrtc": "^155.0.1"
+  },
+  "devDependencies": {
+    "@types/react": "~19.2.2",
+    "typescript": "~5.9.2"
+  },
+  "private": true,
+  "expo": {
+    "autolinking": {
+      "nativeModulesDir": "./modules"
+    }
+  }
+}

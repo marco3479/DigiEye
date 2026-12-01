@@ -1,0 +1,136 @@
+apply plugin: 'com.android.library'
+apply plugin: 'kotlin-android'
+
+group = 'com.digieye.accessibility'
+version = '1.0.0'
+
+android {
+    namespace "com.digieye.accessibility"
+    compileSdkVersion safeExtGet("compileSdkVersion", 35)
+
+    defaultConfig {
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        minSdkVersion safeExtGet("minSdkVersion", 29)
+        targetSdkVersion safeExtGet("targetSdkVersion", 35)
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    implementation project(':expo-modules-core')
+    implementation 'com.facebook.react:react-android'
+    implementation 'androidx.javascriptengine:javascriptengine:1.0.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.google.android.gms:play-services-location:21.3.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+    implementation 'org.json:json:20231013'
+}
+
+def safeExtGet(prop, fallback) {
+    rootProject.ext.has(prop) ? rootProject.ext.get(prop) : fallback
+}
+
+// Both wake and memo stop detection work offline.
+def wakeAssets = layout.buildDirectory.dir('generated/heyDigiAssets')
+android.sourceSets.main.assets.srcDir(wakeAssets)
+def offlineModel = { taskName, assetName, model, checksum ->
+    def archive = wakeAssets.map { it.file(assetName) }
+    def prepare = tasks.register(taskName) {
+        outputs.file(archive)
+        inputs.property('checksum',checksum)
+        doLast {
+            def target = archive.get().asFile
+            target.parentFile.mkdirs()
+            def digest = { file -> java.security.MessageDigest.getInstance('SHA-256').digest(file.bytes).encodeHex().toString() }
+            if (target.isFile() && digest(target) == checksum) return
+            def temp = new File(target.parentFile, assetName + '.download')
+            try {
+                new URL("https://alphacephei.com/vosk/models/${model}.zip").withInputStream { input -> temp.withOutputStream { it << input } }
+                if (digest(temp) != checksum) throw new GradleException("Unexpected model checksum: ${model}")
+                java.nio.file.Files.move(temp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally { temp.delete() }
+        }
+    }
+    tasks.named('preBuild').configure { dependsOn(prepare) }
+}
+offlineModel('prepareHeyDigiModel','hey-digi-en-0.15.zip','vosk-model-small-en-us-0.15','30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498')
+offlineModel('prepareSpanishMemoModel','memo-es-0.42.zip','vosk-model-small-es-0.42','09b239888f633ef2f0b4e09736e3d9936acfd810bc65d53fad45261762c6511f')
+dependencies {
+    implementation 'net.java.dev.jna:jna:5.18.1@aar'
+    implementation 'com.alphacephei:vosk-android:0.3.75@aar'
+}
+
+// A home build contains only the public TLS trust anchor and the address of its Mac.
+// Its existing device token stays in Android's private app storage across upgrades.
+if (providers.gradleProperty('digieyeHomePhone').orNull == 'true') {
+    def configFile = rootProject.file('../server/.env-companion/network.json')
+    def publicCA = rootProject.file('../server/.env-companion/ca.crt')
+    def cloud = providers.gradleProperty('digieyeCloudOrigin').orElse('')
+    def phoneAssets = layout.buildDirectory.dir('generated/homePhoneAssets')
+    def prepare = tasks.register('prepareHomePhoneAssets') {
+        inputs.property("cloudOrigin", cloud)
+        inputs.file(publicCA)
+        inputs.file(configFile)
+        outputs.dir(phoneAssets)
+        doLast {
+            def origin = new groovy.json.JsonSlurper().parse(configFile).origin
+            if (!(origin ==~ /https:\/\/[0-9.]+:[0-9]+/)) throw new GradleException("Run companion-setup for this Mac's Wi-Fi address.")
+            def directory = phoneAssets.get().dir('home-phone').asFile
+            directory.mkdirs()
+            new File(directory, 'origin').text = origin
+            new File(directory, 'ca.crt').bytes = publicCA.bytes
+            def cloudOrigin = cloud.get()
+            if (cloudOrigin && !(cloudOrigin ==~ /https:\/\/[a-z0-9-]+\.vercel\.app/)) throw new GradleException("Expected the HTTPS Vercel production origin")
+            new File(directory, 'cloud-origin').text = cloudOrigin
+        }
+    }
+    android.sourceSets.release.assets.srcDir(phoneAssets)
+    tasks.named('preBuild').configure { dependsOn(prepare) }
+}
+
+if (providers.gradleProperty('digieyePlayVersion').isPresent()) {
+    def cloud = providers.gradleProperty('digieyeCloudOrigin')
+    def playAssets = layout.buildDirectory.dir('generated/playPhoneAssets')
+    def prepare = tasks.register('preparePlayPhoneAssets') {
+        inputs.property('cloudOrigin', cloud.orElse(''))
+        outputs.dir(playAssets)
+        doLast {
+            def origin = cloud.orNull
+            if (!origin || !(origin ==~ /https:\/\/[a-z0-9-]+\.vercel\.app/)) throw new GradleException("Set digieyeCloudOrigin to your HTTPS Vercel origin.")
+            def file = playAssets.get().file('play-phone/cloud-origin').asFile
+            file.parentFile.mkdirs()
+            file.text = origin
+        }
+    }
+    android.sourceSets.release.assets.srcDir(playAssets)
+    tasks.named('preBuild').configure { dependsOn(prepare) }
+}
+
+// The pilot grants a one-time content URI only to this Play app signing certificate.
+def playCertificate = providers.gradleProperty('digieyePlayCertificate')
+if (playCertificate.isPresent()) {
+    def certAssets = layout.buildDirectory.dir('generated/playCertificate')
+    def prepare = tasks.register('preparePlayCertificate') {
+        inputs.property('certificate',playCertificate)
+        outputs.dir(certAssets)
+        doLast {
+            def hash=playCertificate.get().replace(':','').toLowerCase()
+            if (!(hash ==~ /[0-9a-f]{64}/)) throw new GradleException("Invalid Play app signing fingerprint")
+            def dest=certAssets.get().file('transfer-cert.sha256').asFile
+            dest.parentFile.mkdirs()
+            dest.text=hash
+        }
+    }
+    android.sourceSets.release.assets.srcDir(certAssets)
+    tasks.named('preBuild').configure { dependsOn(prepare) }
+}

@@ -1,0 +1,37 @@
+node_modules/
+.expo/
+.expo-shared/
+dist/
+/android/
+/ios/
+.gradle/
+.kotlin/
+.cxx/
+build/
+*.tsbuildinfo
+.DS_Store
+
+.env*
+!.env.example
+
+.voice-test-cache/
+__pycache__/
+
+# Local deployment configuration and signing material
+.vercel/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.key
+*.apk
+*.aab
+
+# Private pilot notes, development logs and optional personal speech fixtures
+/tasks/revamp.md
+/tasks/bilingual-phone-trial.md
+/tasks/DigiEye phone trial guide.docx
+/scripts/ralph/progress.txt
+/scripts/ralph/prd.json
+/modules/accessibility-capture/android/src/androidTest/assets/moto-wake-accent-profile.json
+/modules/accessibility-capture/android/src/androidTest/assets/moto-wake-accent-check.zip

@@ -1,0 +1,18 @@
+// Passed with --init-script by build.sh. Local pilot APKs keep their original identity.
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+    project.pluginManager.withPlugin('com.android.application') {
+        project.androidComponents.finalizeDsl { android ->
+            def version = project.providers.gradleProperty('digieyePlayVersion').get().toInteger()
+            if (version < 2) throw new GradleException("Choose a Play version code of at least 2.")
+            android.defaultConfig.applicationId = 'com.digieye.family'
+            android.defaultConfig.versionCode = version
+            def upload = android.signingConfigs.maybeCreate('familyUpload')
+            upload.storeFile = new File(System.getenv('DIGIEYE_UPLOAD_STORE'))
+            upload.storePassword = System.getenv('DIGIEYE_UPLOAD_PASSWORD')
+            upload.keyAlias = 'digieye-upload'
+            upload.keyPassword = upload.storePassword
+            android.buildTypes.getByName('release').signingConfig = upload
+        }
+    }
+}

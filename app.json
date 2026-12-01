@@ -1,0 +1,33 @@
+{
+  "expo": {
+    "name": "DigiEye",
+    "slug": "digieye",
+    "version": "1.0.6",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#225B50"
+    },
+    "android": {
+      "package": "com.digieye",
+      "adaptiveIcon": {
+        "backgroundColor": "#225B50",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "compileSdkVersion": 35,
+      "targetSdkVersion": 35,
+      "minSdkVersion": 29
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "./plugins/withDigiEyeConfig"
+    ]
+  }
+}

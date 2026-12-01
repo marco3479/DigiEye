@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#2e2535"><link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="48x48" href="/favicon.png">
+  <link rel="apple-touch-icon" href="/icon.png"><link rel="stylesheet" href="/style.css">
+  <title>Conversations · DigiEye</title>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand"><img class="mark" src="/icon-192.png" width="32" height="32" alt="">DigiEye</div>
+    <span class="product">Admin companion</span>
+    <details id="settings" class="settings" hidden><summary>Settings</summary><div class="settings-panel">
+      <form id="name-form"><label for="assistant-name">Assistant name</label>
+        <input id="assistant-name" maxlength="24" required autocomplete="off" aria-describedby="name-state">
+        <button>Save name</button><p id="name-state" role="status"></p>
+      </form>
+      <a href="/calibrate.html">Calibrate “Hey Moto”</a><p id="calibration-state"></p>
+      <button id="remove-calibration" hidden>Remove calibration</button>
+      <button id="mac" hidden>Open Mac companion</button><button id="notifications">Enable notifications</button>
+      <p id="notice" role="status"></p><button id="disconnect">Disconnect browser</button>
+    </div></details>
+  </header>
+  <p id="status" role="status"></p>
+  <main>
+    <form id="pair" hidden>
+      <h1>Pair your browser</h1><p>On the Motorola, open Tools → Conversations. Request a pairing code and enter it here.</p>
+      <label for="code">Eight-digit code</label><input id="code" inputmode="numeric" pattern="[0-9]{8}" minlength="8" maxlength="8" autocomplete="one-time-code" required><button>Pair browser</button>
+    </form>
+    <div id="paired" hidden>
+      <aside aria-label="Conversation history"><h2>Conversations</h2><nav id="list" aria-label="Choose a conversation"></nav></aside>
+      <section class="thread" aria-labelledby="thread-title">
+        <div class="mobile-picker"><label for="picker">Conversations</label><select id="picker"></select></div>
+        <header class="thread-head"><div class="head-inner"><div id="session-meta"></div><h1 id="thread-title" tabindex="-1">Conversations</h1></div></header>
+        <div id="reader" tabindex="0" role="region" aria-label="Conversation transcript"><div id="messages"></div></div>
+      </section>
+    </div>
+  </main>
+  <script src="/app.js"></script>
+</body></html>
