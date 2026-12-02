@@ -77,7 +77,10 @@ export function createProviders(storage, callbackOrigin = origin) {
     config(service);
     let token;
     try { token = await readToken(service); }
-    catch { throw Error("Connect " + service + " on the development computer first."); }
+    catch (error) {
+      if (storage || error.code !== "ENOENT") throw error;
+      throw Error("Connect "+service+" in Phone setup.");
+    }
     if (!token) throw Error("Connect "+service+" in Phone setup.");
     if (Date.now() + 60000 < token.expires_at) return token.access_token;
     if (!token.refresh_token) throw Error("Reconnect " + service + ".");
@@ -95,7 +98,10 @@ export function createProviders(storage, callbackOrigin = origin) {
       const token=await readToken(service);
       if (!token) return "Account sign-in needed";
       return token.refresh_token || (token.access_token && token.expires_at>Date.now()) ? "Account linked" : "Reconnect account";
-    } catch { return "Account sign-in needed"; }
+    } catch (error) {
+      if (storage || error.code !== "ENOENT") throw error;
+      return "Account sign-in needed";
+    }
   }
   async function providerAction(action, args) {
     if (action === "status") return {gmail:await accountStatus("gmail"),x:await accountStatus("x"),google:await accountStatus("google")};

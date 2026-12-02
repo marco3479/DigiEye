@@ -1,0 +1,21 @@
+<resources>
+    <string name="quick_title">Controles de %1$s</string>
+    <string name="quick_save">Guardar grabación</string>
+    <string name="quick_unmute">Activar micrófono</string>
+    <string name="quick_mute">Silenciar micrófono</string>
+    <string name="quick_end">Terminar conversación</string>
+    <string name="quick_start">Iniciar conversación</string>
+    <string name="quick_in_call">Hay una llamada en curso.</string>
+    <string name="widget_talk">Hablar</string>
+    <string name="widget_mute">Silenciar</string>
+    <string name="widget_unmute">Activar</string>
+    <string name="widget_end">Terminar</string>
+    <string name="widget_save">Guardar</string>
+    <string name="widget_call">En llamada</string>
+    <string name="widget_expand">Mostrar controles de %1$s</string>
+    <string name="widget_collapse">Contraer controles de %1$s</string>
+    <string name="widget_left">Mover a la izquierda</string>
+    <string name="widget_right">Mover a la derecha</string>
+    <string name="widget_up">Mover hacia arriba</string>
+    <string name="widget_down">Mover hacia abajo</string>
+</resources>

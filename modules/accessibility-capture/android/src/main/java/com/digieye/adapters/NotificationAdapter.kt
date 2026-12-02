@@ -149,10 +149,7 @@ class NotificationAdapter(private val context: Context) {
     }
 
     fun toggleProactive(enabled: Boolean): String {
-        context.getSharedPreferences("digieye_config", Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("proactive_notifications_enabled", enabled)
-            .apply()
+        com.digieye.accessibility.MessageAnnouncements.setEnabled(context, enabled)
 
         return if (enabled) {
             "Proactive notification announcements are now on."

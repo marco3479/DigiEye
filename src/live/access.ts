@@ -2,9 +2,9 @@ import {PermissionsAndroid as P} from "react-native";
 import Phone from "../../modules/accessibility-capture";
 
 export const accessGroups = [
+  {label:"Calling", detail:"Find a saved contact and call them after a spoken confirmation", permissions:[P.PERMISSIONS.READ_CONTACTS,P.PERMISSIONS.CALL_PHONE]},
   {label:"Contacts", detail:"Look up, add and update contacts", permissions:[P.PERMISSIONS.READ_CONTACTS,P.PERMISSIONS.WRITE_CONTACTS]},
-  {label:"Calling", detail:"Place a call after spoken confirmation", permissions:[P.PERMISSIONS.CALL_PHONE]},
-  {label:"Incoming calls", detail:"Announce cellular calls and listen for “answer phone” while hands-free is on", permissions:[P.PERMISSIONS.READ_PHONE_STATE,P.PERMISSIONS.ANSWER_PHONE_CALLS]},
+  {label:"Incoming calls", detail:"Say “answer,” “pick it up,” or “decline” while ringing. WhatsApp needs notification access.", permissions:[P.PERMISSIONS.READ_PHONE_STATE,P.PERMISSIONS.ANSWER_PHONE_CALLS]},
   {label:"Caller identification", detail:"Identify callers by number when Android provides it", permissions:[P.PERMISSIONS.READ_CALL_LOG]},
   {label:"Text messages", detail:"Read recent SMS and send a reviewed message", permissions:[P.PERMISSIONS.READ_SMS,P.PERMISSIONS.SEND_SMS]},
   {label:"Calendar", detail:"Read today’s agenda",permissions:[P.PERMISSIONS.READ_CALENDAR]},

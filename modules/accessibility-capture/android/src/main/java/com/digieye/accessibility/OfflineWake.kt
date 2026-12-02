@@ -12,6 +12,7 @@ import java.util.zip.ZipInputStream
 
 /** Wake audio and hypotheses stay on the device. Live gets the microphone only after a match. */
 internal class OfflineWake(private val model: Model, private val context: Context) : AutoCloseable {
+    private var ringingMic: RingingMicrophone? = null
     private var speech: SpeechService? = null
     private var recognizer: Recognizer? = null
 
@@ -34,11 +35,27 @@ internal class OfflineWake(private val model: Model, private val context: Contex
         }, onFailure)
     }
 
-    fun listenForCall(onCommand: (String) -> Unit, onFailure: (String) -> Unit) {
+    fun listenForCall(onCommand: (CallDecision) -> Unit, onFailure: (String) -> Unit) {
         close()
-        val commands = setOf("answer phone", "answer the phone", "answer call", "answer the call", "pick up",
-            "decline call", "decline the call", "reject call")
-        listen(Recognizer(model, 16000f, grammar(commands)), commands, { command, _ -> onCommand(command) }, onFailure)
+        val phrases = CallDecision.byPhrase
+        // Competing phrases keep the ringtone, our own announcement and negated requests
+        // from being forced into the nearest command by the small on-device grammar.
+        val vocabulary = phrases.keys + setOf("incoming call", "incoming call from", "incoming whatsapp call",
+            "do not answer", "don't answer", "do not pick up", "i don't know", "hello", "phone", "call")
+        fun decoder() = Recognizer(model, 16000f, grammar(vocabulary)).apply { setEndpointerMode(1) }
+        fun fallback(reason: String) {
+            close()
+            android.util.Log.w("DigiEyeCall", "Using speech recognition microphone: $reason")
+            DebugErrors.get(context).append("", "Call microphone fallback · $reason")
+            try {
+                listen(decoder(), phrases.keys, { words, _ -> onCommand(phrases.getValue(words)) }, onFailure)
+            } catch (e: Exception) { onFailure(e.javaClass.simpleName) }
+        }
+        val callDecoder = decoder()
+        recognizer = callDecoder
+        val mic = RingingMicrophone(callDecoder, onCommand, { DebugErrors.get(context).append("", it) }, ::fallback)
+        ringingMic = mic
+        try { mic.start() } catch (e: Exception) { fallback(e.message ?: e.javaClass.simpleName) }
     }
 
     private fun grammar(phrases: Set<String>) = JSONArray((phrases + "[unk]").toList()).toString()
@@ -63,6 +80,8 @@ internal class OfflineWake(private val model: Model, private val context: Contex
     }
 
     override fun close() {
+        ringingMic?.close()
+        ringingMic = null
         val old = speech
         speech = null
         old?.cancel()

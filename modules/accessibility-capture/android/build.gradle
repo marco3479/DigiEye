@@ -9,6 +9,10 @@ android {
     compileSdkVersion safeExtGet("compileSdkVersion", 35)
 
     defaultConfig {
+        if (project.hasProperty("digieyeWhatsAppCallFixture")) {
+            // Isolated notification contract on the disposable AVD. Only the test APK changes ID.
+            testApplicationId "com.whatsapp"
+        }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         minSdkVersion safeExtGet("minSdkVersion", 29)
         targetSdkVersion safeExtGet("targetSdkVersion", 35)
@@ -39,6 +43,16 @@ dependencies {
 def safeExtGet(prop, fallback) {
     rootProject.ext.has(prop) ? rootProject.ext.get(prop) : fallback
 }
+
+// Play the existing voice recordings as Android communication audio.
+def greetingResources = layout.buildDirectory.dir('generated/voiceGreetingRes')
+def prepareGreetings = tasks.register('prepareVoiceGreetings', Copy) {
+    from(rootProject.file('../assets')) { include 'voice-welcome.mp3', 'memo-saved.mp3', 'memo-saved-es.mp3' }
+    into(greetingResources.map { it.dir('raw') })
+    rename { it.replace('-', '_') }
+}
+android.sourceSets.main.res.srcDir(greetingResources)
+tasks.named('preBuild').configure { dependsOn(prepareGreetings) }
 
 // Both wake and memo stop detection work offline.
 def wakeAssets = layout.buildDirectory.dir('generated/heyDigiAssets')

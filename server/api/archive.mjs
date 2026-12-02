@@ -65,6 +65,6 @@ export async function handleArchive(request, transaction = transact, generateRev
       await reviewEnded(phone ? input.session.id : input.id,transaction,generateReview).catch(error=>recordError("archive.review",error));
     }
     return result;
-  } catch (error) {recordError("archive.storage",error);return json(503,{error:"History temporarily unavailable. Try again."});}
+  } catch (error) {recordError("archive.storage",error);return json(503,{code:"history_unavailable",error:"Conversation history is temporarily unavailable on DigiEye’s server. You can continue talking to Moto."});}
 }
 export default {fetch:observed("archive",request=>handleArchive(request))};

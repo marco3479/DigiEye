@@ -20,6 +20,7 @@ function phoneFixture() {
   const phone = {
     isPhoneLocked: () => !!state.locked,
     autoTranscribe: () => !!state.cloud,
+    messageAnnouncementControl: (action,minutes) => { calls.push([action,minutes]); return "device receipt"; },
     speakAndWait: async message => { calls.push(["speech", message]); },
     screenAction: invoke, phoneAction: invoke, liveRequest: invoke, readNotes: () => state.book, saveNotes: value => { state.book = value; },
   };
@@ -27,8 +28,9 @@ function phoneFixture() {
     "../../modules/accessibility-capture": { default: phone },
     "react-native": { PermissionsAndroid: {
       PERMISSIONS: Object.fromEntries(["READ_CONTACTS","WRITE_CONTACTS","CALL_PHONE","SEND_SMS","READ_SMS","READ_CALENDAR"].map(p => [p,p])),
-      RESULTS: { GRANTED: "granted" }, check: async () => false,
-      request: async p => { permissions.push(p); return state.denied === p ? "denied" : "granted"; },
+      RESULTS: { GRANTED: "granted" },
+      check: async p => { permissions.push(p); return state.denied !== p; },
+      request: async () => { throw Error("Unexpected Android dialog during a voice action"); },
     } },
   });
   async function run(name, args = {}, handsFree = false) {
@@ -64,6 +66,24 @@ test("an ambiguous name, denied permission and a session ended at review cannot 
     else await assert.rejects(action, /several|permission/i);
     assert.equal(f.calls.some(([op]) => op === "communicate"), false);
   }
+});
+
+test("calling preflight explains missing setup before review or handoff", async () => {
+  for (const missing of ["CALL_PHONE","READ_CONTACTS"]) {
+    const f = phoneFixture();
+    f.state.denied = missing;
+    await assert.rejects(f.run("communicate",{channel:"call",recipient:"Robin"}),/Phone tasks → Calling/);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test("a number can be called without contacts access", async () => {
+  const f = phoneFixture();
+  f.state.denied = "READ_CONTACTS";
+  await f.run("communicate",{channel:"call",recipient:"+12025550123"});
+  assert.deepEqual(f.permissions, ["CALL_PHONE"]);
+  assert.equal(f.calls.filter(([op])=>op==="communicate").length, 1);
 });
 
 const protectedActions = [
@@ -259,4 +279,66 @@ test("a changed screen yields the current controls and never automatically repla
   const count=f.calls.length;
   assert.match(await f.run("screen",{},true),/action missing/);
   assert.equal(f.calls.length,count);
+});
+
+test("ringtone verification only reads contacts and never opens an edit proposal",async()=>{
+  const f=phoneFixture();
+  f.results.ringtone_check='[{"name":"Robin","status":"phone_default"}]';
+  assert.match(await f.run("ringtones",{action:"check",names:["Robin"]}),/phone_default/);
+  assert.deepEqual(f.calls.map(c=>c[0]),["ringtone_check"]); assert.deepEqual(f.permissions,["READ_CONTACTS"]);
+  assert.deepEqual(f.reviews,[]);
+  f.state.locked=true;
+  assert.match(await f.run("ringtones",{action:"check",names:["Robin"]}),/Unlock/);
+  assert.equal(f.calls.length,1);
+});
+
+test("a disconnect while resolving a named call cannot open a stale approval or dial",async()=>{
+  const f=phoneFixture();
+  let finish;
+  f.results.resolve=new Promise(resolve=>{finish=resolve;});
+  const pending=f.run("communicate",{channel:"call",recipient:"Robin"});
+  await new Promise(resolve=>setImmediate(resolve));
+  f.state.current=false; finish("+12025550123");
+  assert.match(await pending,/before approval/);
+  assert.deepEqual(f.reviews,[]); assert.deepEqual(f.calls.map(x=>x[0]),["resolve"]);
+});
+
+test("all-contact ringtone scope gets one counted review and only applies the reviewed snapshot",async()=>{
+  for(const decision of ["yes","no","lock","empty"]){
+    const f=phoneFixture(),members=decision==="empty"?[]:[{id:1},{id:2}];
+    const plan={tone:"Target",protectedTone:"Keep",protectedCount:4,skipped:1,already:3,members};
+    f.results.ringtone_group_prepare=JSON.stringify(plan);
+    f.state.approve=decision!=="no";
+    if(decision==="lock") f.state.onReview=()=>{f.state.locked=true;};
+    await f.run("group_ringtone",{tone:"Target",preserve_tone:"Keep"});
+    assert.equal(f.reviews.length,decision==="empty"?0:1);
+    if(f.reviews.length) assert.match(f.reviews[0][1],/2 named phone contacts.*Keep for 4/);
+    assert.deepEqual(f.calls.filter(([op])=>op==="ringtone_group_apply"),["yes","empty"].includes(decision)?[["ringtone_group_apply",plan]]:[]);
+  }
+});
+
+test("locked caller can manage message alerts without a screen or confirmation",async()=>{
+  const f=phoneFixture();
+  f.state.locked=true;
+  for (const action of ["status","on","off","pause","resume"]) {
+    assert.equal(await f.run("message_announcements",{action,minutes:60}),"device receipt");
+    assert.deepEqual(f.calls.at(-1),[action,action==="pause"?60:0]);
+  }
+  assert.match(await f.run("message_announcements",{action:"pause",minutes:-1}),/how many minutes/);
+  assert.equal(f.calls.length,5);
+  assert.equal(f.reviews.length,0);
+});
+
+test("a valid Home rename uses the native receipt once and needs no second approval",async()=>{
+  const f=phoneFixture(), args={action:"rename",path:"random thoughts",new_name:"daily thoughts"};
+  f.results.home_files="Renamed random thoughts to daily thoughts.";
+  assert.equal(await f.run("home_files",args),f.results.home_files);
+  assert.deepEqual(f.reviews,[]);
+  assert.deepEqual(f.calls,[["home_files",args]]);
+  for (const invalid of [".daily thoughts","../elsewhere","two/names",""]) {
+    assert.match(await f.run("home_files",{...args,new_name:invalid}),/Ask|ask/);
+  }
+  f.state.locked=true;
+  assert.match(await f.run("home_files",args),/Unlock/);
+  assert.equal(f.calls.length,1);
 });

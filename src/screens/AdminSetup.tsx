@@ -5,17 +5,18 @@ import Phone from "../../modules/accessibility-capture";
 import {Action, Icon, Row, Wave} from "./voiceUI";
 import {useTheme} from "./theme";
 
-type Checks = {paired:boolean; mic:boolean; screen:boolean; notifications:boolean; alerts:boolean; permissions:Record<string,string>};
-export default function AdminSetup({name,saveName,handsFree, toggleWake, busy, guide, openConversation, report}:{
+type Checks = {paired:boolean; mic:boolean; screen:boolean; notifications:boolean; alerts:boolean; pauseUntil:number; permissions:Record<string,string>};
+export default function AdminSetup({name,saveName,handsFree, toggleWake, busy, guide, openConversation, openCompanion, report}:{
   name:string; saveName:(value:string)=>Promise<string>;
   handsFree:"off"|"starting"|"on"; toggleWake:()=>void; busy:boolean;
-  guide:()=>void; openConversation:()=>void; report:(text:string)=>void;
+  guide:()=>void; openConversation:()=>void; openCompanion:()=>void; report:(text:string)=>void;
 }) {
   const {s, color, mode, choose} = useTheme();
   const [showAppearance,setShowAppearance] = useState(false);
   const [apps,setApps] = useState<Awaited<ReturnType<typeof appConnections>>>();
   const [checks,setChecks] = useState<Checks>();
   const [checkFailed,setCheckFailed] = useState(false);
+  const [widget,setWidget] = useState(() => Phone.voiceWidgetEnabled());
   const [batch,setBatch] = useState(() => Phone.batchReviews());
   const [callerNames,setCallerNames] = useState(() => Phone.callerVoiceNames?.() ?? false);
   const [autoTranscribe,setAutoTranscribe] = useState(() => Phone.autoTranscribe?.() ?? true);
@@ -39,17 +40,22 @@ export default function AdminSetup({name,saveName,handsFree, toggleWake, busy, g
         void appConnections().then(value=>{if (mounted && request === version) setApps(value);}).catch(()=>{if (mounted && request===version) setApps(undefined);});
         Phone.refreshCallControls();
         const [paired,mic,screen,permissions] = await Promise.all([Phone.livePaired(),PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO),Phone.isServiceEnabled(),phoneAccess()]);
-        if (mounted && request === version) {setChecks({paired,mic,screen,permissions,notifications:Phone.notificationAccess(),alerts:Phone.messageAlerts()}); setCheckFailed(false);}
+        if (mounted && request === version) {setChecks({paired,mic,screen,permissions,notifications:Phone.notificationAccess(),alerts:Phone.messageAlerts(),pauseUntil:Phone.messageAlertsPausedUntil()}); setCheckFailed(false);}
       } catch {if (mounted && request === version) {setChecks(undefined); setCheckFailed(true);}}
     };
     void refresh();
     const listener = AppState.addEventListener("change", state => {if (state === "active") void refresh();});
     return () => {mounted=false; listener.remove();};
   }, [revision,handsFree]);
+  useEffect(() => {
+    if (!checks?.pauseUntil) return;
+    const timer = setTimeout(() => setRevision(v=>v+1), Math.min(2147483647, Math.max(0, checks.pauseUntil-Date.now())));
+    return () => clearTimeout(timer);
+  }, [checks?.pauseUntil,revision]);
   const unknown = checkFailed ? "Status unavailable" : "Checking…";
   const ready = handsFree === "on";
   const title = ready ? `Hey ${name} is on` : handsFree === "starting" ? "Starting hands-free" : "Hands-free is off";
-  const detail = ready ? `Say “Hey ${name}”. After the greeting, ask for help.` :
+  const detail = ready ? `Say “Hey ${name}”. You can start talking during the greeting.` :
     "Enable the wake phrase so the phone user can ask for help from another app.";
   return <>
     <Text accessibilityRole="header" style={s.heading}>Phone setup</Text>
@@ -61,6 +67,20 @@ export default function AdminSetup({name,saveName,handsFree, toggleWake, busy, g
       <Action label={ready ? "Turn off hands-free" : `Enable Hey ${name} across apps`} icon={ready ? "power" : "radio"}
         disabled={handsFree === "starting" || (!ready && busy)} action={toggleWake}/>
     </View>
+    <View style={s.group}><Row label="Admin companion" icon="monitor" description="Pair a browser and choose which conversations to share." action={openCompanion}/></View>
+    <View style={s.stack}><Text accessibilityRole="header" style={s.sectionTitle}>Phone tasks</Text>
+      <View style={s.group}>{accessGroups.map(group=><Row key={group.label} label={group.label} icon="key"
+        description={group.detail+" · "+(checks?.permissions[group.label] ?? unknown)}
+        action={async()=>{
+          try {
+            const missing: Parameters<typeof PermissionsAndroid.request>[0][] = [];
+            for (const permission of group.permissions) if (!await PermissionsAndroid.check(permission)) missing.push(permission);
+            if (!missing.length) {report(group.label+" access allowed.");return;}
+            const result=await PermissionsAndroid.requestMultiple(missing);
+            if (Object.values(result).includes(PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN)) await Linking.openSettings();
+          } catch {report("Could not update "+group.label+" access.");}
+          finally {setRevision(n=>n+1);}
+        }}/>)}</View></View>
     <View style={s.stack}>
       <Text accessibilityRole="header" style={s.sectionTitle}>Device setup</Text>
       <View style={s.group}>
@@ -123,6 +143,12 @@ export default function AdminSetup({name,saveName,handsFree, toggleWake, busy, g
         <View style={s.divider}/><Row label="Phone accessibility settings" icon="smartphone" accent={color.green}
           description={!checks ? unknown : checks.screen ? "Screen assistance enabled" : "Enable DigiEye to use controls in other apps"}
           action={Phone.openAccessibilitySettings}/>
+        <View style={s.divider}/><Row label="Floating voice controls" icon="mic"
+          description={widget ? "On · Drag the DigiEye logo to move the controls. Tap it to fold or expand them." : "Off · Show Talk and microphone controls over other apps"}
+          action={() => {Phone.setVoiceWidgetEnabled(!widget); setWidget(!widget); if (!widget && checks?.screen === false) Phone.openAccessibilitySettings();}}/>
+        <View style={s.divider}/><Row label="Accessibility shortcut" icon="mic"
+          description="In Android Accessibility, select DigiEye and enable its shortcut. Choose the accessibility button. With hands-free on, its controls work over your current app."
+          action={Phone.openAccessibilitySettings}/>
         <View style={s.divider}/><Row label="Group similar approvals" icon="layers"
           description={batch ? "Offer one approval per type of change for this conversation" : "Ask for each reviewed action"}
           action={() => {Phone.setBatchReviews(!batch);setBatch(!batch);}}/>
@@ -136,8 +162,8 @@ export default function AdminSetup({name,saveName,handsFree, toggleWake, busy, g
           description={checks?.notifications ? "WhatsApp previews available" : "Allow DigiEye to read incoming message previews"}
           action={() => {void Linking.sendIntent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS").catch(() => report("Open Settings and search for Notification access."));}}/>
         <View style={s.divider}/><Row label="Announce new messages" icon="volume-2"
-          description={checks?.alerts ? "On · names and message contents stay private" : `Off · announce SMS and WhatsApp while waiting for Hey ${name}`}
-          action={() => {Phone.setMessageAlerts(!Phone.messageAlerts()); setRevision(v=>v+1);}}/>
+          description={checks?.pauseUntil ? "Paused until "+new Date(checks.pauseUntil).toLocaleString()+ " · Tap to resume" : checks?.alerts ? "On · names and message contents stay private" : `Off · announce SMS and WhatsApp while waiting for Hey ${name}`}
+          action={() => {Phone.setMessageAlerts(Boolean(Phone.messageAlertsPausedUntil()) || !Phone.messageAlerts()); setRevision(v=>v+1);}}/>
       </View>
     </View>
     <View style={s.stack}><Text accessibilityRole="header" style={s.sectionTitle}>Communication apps</Text>
@@ -157,19 +183,6 @@ export default function AdminSetup({name,saveName,handsFree, toggleWake, busy, g
         return <Text key={name} style={s.body}>{labels[name]} · {checks?.screen ? "Screen access enabled" : "Screen access needed"} · {apps.notificationAccess ? "Previews enabled" : "Previews off"}{account ? " · "+account : ""}</Text>;
       }) : <Text style={s.body}>App connection status unavailable</Text>}
     </View>
-    <View style={s.stack}><Text accessibilityRole="header" style={s.sectionTitle}>Phone tasks</Text>
-      <View style={s.group}>{accessGroups.map(group=><Row key={group.label} label={group.label} icon="key"
-        description={group.detail+" · "+(checks?.permissions[group.label] ?? unknown)}
-        action={async()=>{
-          try {
-            const missing: Parameters<typeof PermissionsAndroid.request>[0][] = [];
-            for (const permission of group.permissions) if (!await PermissionsAndroid.check(permission)) missing.push(permission);
-            if (!missing.length) {report(group.label+" access allowed.");return;}
-            const result=await PermissionsAndroid.requestMultiple(missing);
-            if (Object.values(result).includes(PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN)) await Linking.openSettings();
-          } catch {report("Could not update "+group.label+" access.");}
-          finally {setRevision(n=>n+1);}
-        }}/>)}</View></View>
     <View style={s.stack}><Text accessibilityRole="header" style={s.sectionTitle}>Conversations</Text>
       <Text style={s.body}>Read saved transcripts and pair your admin browser in Tools → Conversations.</Text>
       <View style={s.group}><Row label="Open conversation" icon="headphones" action={openConversation}/>

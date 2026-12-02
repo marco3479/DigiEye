@@ -29,10 +29,14 @@ export class HistoryState {
       const s=sessions[0];
       if (!s) return {found:false};
       const lines=useful(s);
+      const instructions = session => useful(session).filter(l=>l.role==="You").slice(-4)
+        .map(l=>({role:l.role,text:l.text.length>1800 ? l.text.slice(0,1100)+" … "+l.text.slice(-690) : l.text}));
+      const receipts = session => useful(session).filter(l=>l.role==="Phone" &&
+        /^(?:Verified|Saved|Finished|Moved|Created|Assigned)\b/i.test(l.text)).slice(-3).map(brief);
       return {id:s.id,started:s.started,ended:s.ended,firstRequest:brief(lines.find(l=>l.role==="You")),
-        verifiedReceipts:lines.filter(l=>l.role==="Phone" && /^(?:Verified|Saved|Finished|Moved|Created|Assigned)\b/i.test(l.text)).slice(-3).map(brief),
-        lastRequests:lines.filter(l=>l.role==="You").slice(-4).map(brief),
-        recent:lines.slice(-15).map(brief),lineCount:lines.length};
+        verifiedReceipts:receipts(s),lastRequests:instructions(s),recent:lines.slice(-15).map(brief),lineCount:lines.length,
+        preceding:sessions.slice(1,3).map(prior=>({id:prior.id,started:prior.started,
+          lastRequests:instructions(prior),verifiedReceipts:receipts(prior)}))};
     }
     if (mode==="search") {
       if (typeof query!=="string" || !query.trim() || query.length>180) throw Error("Use short search terms.");
@@ -118,7 +122,7 @@ export class HistoryState {
       case "recall": return this.recall(input);
       case "list": return {sessions:this.sessions(), paired:!!this.state.browser, origin:this.origin};
       case "mac_pair": {
-        if (!this.state.browser) throw Error("Pair the first admin browser from the Motorola.");
+        if (!this.state.browser) throw Error("Pair the first admin browser from the phone running DigiEye.");
         const code=String(randomInt(10000000,100000000));
         this.macTicket={hash:digest(code),viewer:this.state.browser,until:Date.now()+300000,attempts:0};
         return {code};

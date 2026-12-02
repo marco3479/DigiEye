@@ -253,14 +253,39 @@ test("only standalone memo instructions get local recording review", () => {
 });
 
 
-test("the handset greets once as soon as voice is ready and opens its mic after playback", async t => {
-  let finished; const events=[];
-  const f=connection({opening:(_memo,done)=>{finished=done;events.push("played");return ()=>events.push("released");}});
+test("speech during the greeting keeps its first word and cuts playback on the same event", async t => {
+  let finished;
+  const events=[], diagnostics=[];
+  const f=connection({opening:(_memo,done)=>{finished=done;events.push("played");return ()=>events.push("released");},
+    diagnostic:line=>diagnostics.push(line)});
+  t.after(f.cleanup);
+  await f.session.start();
+  f.event({type:"session.started"});await tick();
+  assert.equal(f.track.enabled,true);
+  assert.deepEqual(events,["played"]);
+  f.event({type:"session.input_transcript.delta",delta:"Call"});
+  assert.deepEqual(events,["played","released"]);
+  f.event({type:"session.input_transcript.delta",delta:" Alex."});
+  f.event({type:"session.output_transcript.delta",delta:"Sure."});
+  // The provider can deliver trailing caller words after reply output has begun.
+  f.event({type:"session.input_transcript.delta",delta:" please."});
+  f.event({type:"session.output_transcript.delta",delta:" One moment."});
+  finished();
+  f.event({type:"session.started"});await tick();
+  assert.deepEqual(f.transcripts,["Call"," Alex."," please."]);
+  assert.deepEqual(events,["played","released"]);
+  assert.equal(diagnostics.filter(line=>line.startsWith("Voice timing · caller transcript to reply transcript")).length,1);
+});
+
+test("normal greeting completion preserves a deliberate mute", async t => {
+  let finished, releases=0;
+  const f=connection({opening:(_memo,done)=>{finished=done;return ()=>releases++;}});
   t.after(f.cleanup);await f.session.start();f.event({type:"session.started"});await tick();
-  assert.deepEqual(events,["played"]);assert.equal(f.track.enabled,false);
-  finished();assert.equal(f.track.enabled,true);
-  f.event({type:"session.input_transcript.delta",delta:"Read my note."});
-  f.event({type:"session.started"});await tick();assert.deepEqual(events,["played","released"]);
+  f.event({type:"session.input_transcript.delta",delta:""});
+  assert.equal(releases,0);
+  f.session.mute(true);finished();finished();
+  assert.equal(f.track.enabled,false);
+  assert.equal(releases,1);
 });
 
 test("replay means original audio, with quoted and negated requests left alone", () => {
@@ -544,4 +569,102 @@ test("an isolated bad frame is tolerated, and three consecutive unreadable frame
   assert.equal(f.channels.length,2);
   assert.ok(log.some(s=>s.includes('"consecutive":3')));
   assert.ok(!log.some(s=>s.includes("private invalid payload")));
+});
+
+test("a stale commentary target cannot interrupt a pending device action", async t=>{
+  const read=deferred(),log=[];
+  const f=connection({diagnostic:s=>log.push(s),handler:()=>read.promise});
+  t.after(f.cleanup); await f.session.start(); f.event({type:"session.started"}); await tick();
+  f.event({type:"session.input_transcript.delta",delta:"Check a contact's ringtone."});
+  f.event(group("completed_decision",{type:"response.completed",response:{output:[
+    {...call("ring_check"),name:"ringtones",arguments:'{"action":"check","names":["Robin"]}'}]}}));
+  await tick();
+  const progress=f.sent.find(m=>m.type==="session.commentary.append");
+  assert.ok(progress); assert.equal(progress.delegation_id,null);
+  for(let i=0;i<4;i++) f.event({type:"error",error:{type:"invalid_request_error",
+    param:"delegation_id",message:"Unknown client or Decision delegation."}});
+  read.resolve("phone_default"); await tick();
+  assert.equal(f.channels.length,1); assert.equal(f.executed.length,1);
+  assert.equal(f.sent.find(m=>m.item?.call_id==="ring_check").item.output,"phone_default");
+  assert.equal(f.sent.at(-1).type,"response.create"); assert.deepEqual(f.reasons,[]);
+  assert.ok(log.some(l=>l.includes("Error detail") && l.includes("ring_check") && l.includes("delegation_id")));
+});
+
+test("only an unanswered phone proposal can be offered again as unexecuted work after disconnect",async t=>{
+  for(const answered of [true,false]){
+    const requests=[];
+    const f=connection({timer:async()=>{},liveRequest:async(path,body)=>{requests.push({path,body});return '{"sdp":"answer"}';}});
+    t.after(f.cleanup); await f.session.start(); f.event({type:"session.started"}); await tick();
+    f.session.askApproval("Call Robin?");
+    if(answered) f.session.clearApproval();
+    f.channels[0].onclose(); await tick();
+    const context=JSON.parse(requests[1].body).context;
+    assert.equal(context.includes("BEFORE execution"),!answered);
+    assert.equal(context.includes("Call Robin?"),!answered);
+  }
+});
+
+test("the first addressed farewell after the observed wrap-up closes without a repeat",()=>{
+  const {endsVoice}=load("review");
+  const fragments=[" Okay, perfect. Thank"," you",". That's all set"," then",". Bye",", Moto"];
+  assert.equal(endsVoice(fragments.slice(0,4).join(""),"Moto"),false);
+  for (const prefix of ["","you. ","I got the result. "]) {
+    const text=prefix ? prefix+"That's all set then. Bye, Moto" : fragments.join("");
+    assert.equal(endsVoice(text,"Moto"),true,text);
+  }
+  for (const text of ["Bye Moto Bye Moto","Perfecto, gracias. Eso es todo. Adiós, Moto."]) assert.ok(endsVoice(text,"Moto"));
+  for (const text of ["Write: That's all set then. Bye, Moto.","That's all set then. Bye Moto is the title.","Say “Bye Moto”","Should I say bye Moto?"]) assert.equal(endsVoice(text,"Moto"),false,text);
+});
+
+test("agent end_voice releases the mic even with a pending action and no local farewell",async t=>{
+  const wait=deferred();
+  const f=connection({handler:name=>{
+    if(name==="end_voice") {f.session.close();return "Voice ended.";}
+    return wait.promise;
+  }});
+  t.after(f.cleanup); await f.session.start();
+  const invoke=output=>f.event(group("decision",{type:"response.completed",response:{output}}));
+  invoke([call("busy")]); await tick();
+  invoke([call("unwanted"),{...call("end","{}"),name:"end_voice"}]);
+  await tick(); assert.deepEqual(f.executed.map(([name])=>name),["note","end_voice"]);
+  assert.ok(f.track.stopped); assert.equal(f.sent.at(-1).type,"session.close");
+  wait.resolve("finished"); await tick(); assert.equal(f.executed.length,2);
+});
+
+test("an addressed farewell can be its own sentence after an unrelated answer",()=>{
+  const {endsVoice}=load("review");
+  // The Motorola delivered these two caller deltas 1.3 seconds apart,
+  // with an assistant acknowledgment between them.
+  const first=" Nothing, thanks. Bye";
+  assert.equal(endsVoice(first+" Moto.","Moto"),true);
+  for (const phrase of ["Nothing thanks bye Moto", "I found it. Bye, Moto!", "Ya terminé. Adiós Moto.", "Is that done? Bye, Luna."])
+    assert.ok(endsVoice(phrase,phrase.includes("Luna")?"Luna":"Moto"),phrase);
+  for (const phrase of ["Write this down. Bye Moto.", "Text him, thanks bye Moto", "What if I say bye Moto?", "I found it. Bye, Martin.", "No thanks. Bye Moto is the title."])
+    assert.equal(endsVoice(phrase,"Moto"),false,phrase);
+});
+
+test("spoken approvals include scoped options only when the phone can honor them",async t=>{
+  const f=connection();
+  t.after(f.cleanup);await f.session.start();
+  f.session.askApproval("Move Packing into Trips.","file moves");
+  const scoped=f.sent.at(-1).content;
+  assert.match(scoped,/Just once, allow the rest of the file moves this conversation, or cancel/);
+  assert.match(scoped,/language the caller used/);
+  f.session.askApproval("Place the call?");
+  assert.doesNotMatch(f.sent.at(-1).content,/allow the rest/);
+});
+
+test("a repeated relocation gets its original receipt until the caller gives a new request",async t=>{
+  const f=connection({handler:async()=>"Moved Birch to Cabinet."});
+  t.after(f.cleanup);await f.session.start();
+  const move=id=>f.event(group(id,{type:"response.completed",response:{output:[{
+    type:"function_call",name:"home_files",call_id:id,arguments:JSON.stringify({action:"move",path:"Birch",destination_folder:"Cabinet"})
+  }]}}));
+  move("first");await tick();move("after-approval");await tick();
+  assert.equal(f.executed.length,1);
+  const receipts=f.sent.filter(m=>m.item?.type==="function_call_output").map(m=>JSON.parse(m.item.output));
+  assert.equal(receipts.length,2);assert.deepEqual(receipts[0],receipts[1]);
+  assert.equal(receipts[0].receipt,"Moved Birch to Cabinet.");
+  f.event({type:"session.input_transcript.delta",delta:"I moved it back. Move it again."});
+  move("fresh");await tick();assert.equal(f.executed.length,2);
 });

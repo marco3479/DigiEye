@@ -114,7 +114,11 @@ for permission in RECORD_AUDIO READ_CONTACTS WRITE_CONTACTS; do
   adb -s "$ANDROID_SERIAL" shell pm grant com.digieye "android.permission.$permission"
 done
 adb -s "$ANDROID_SERIAL" install -t modules/accessibility-capture/android/build/outputs/apk/androidTest/debug/accessibility-capture-debug-androidTest.apk
-adb -s "$ANDROID_SERIAL" shell am instrument -w com.digieye.accessibility.test/androidx.test.runner.AndroidJUnitRunner > "$cache/native.log"
+runner=(am instrument -w)
+if [[ -n "${DIGIEYE_NATIVE_TEST_CLASS:-}" ]]; then
+  runner+=(-e class "$DIGIEYE_NATIVE_TEST_CLASS")
+fi
+adb -s "$ANDROID_SERIAL" shell "${runner[@]}" com.digieye.accessibility.test/androidx.test.runner.AndroidJUnitRunner > "$cache/native.log"
 if ! grep -Eq '^OK \([0-9]+ tests?\)' "$cache/native.log"; then cat "$cache/native.log"; exit 1; fi
 cat "$cache/native.log"
 node "$work/server/device.mjs" pair "$ANDROID_SERIAL"

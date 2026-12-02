@@ -182,6 +182,7 @@ function render(next) {
   if(switched)reader.scrollTop=0;
   else reader.scrollTop=nearEnd && !session.ended ? reader.scrollHeight : offset;
 }
+let nextRefresh = 0;
 async function refresh() {
   if (loading) return;
   loading=true;
@@ -189,6 +190,11 @@ async function refresh() {
     const response=await fetch("/history",{cache:"no-store"});
     if (response.status===403) {
       el("paired").hidden=true; el("pair").hidden=false; el("settings").hidden=true;render([]);selection=undefined; return;
+    }
+    if(response.status===503) {
+      nextRefresh=Date.now()+60000;
+      el("status").textContent="Conversation history is temporarily unavailable on DigiEye’s server. This page will retry in a minute.";
+      return;
     }
     if(!response.ok) throw Error();
     const data=await response.json();
@@ -204,6 +210,7 @@ async function refresh() {
       }).catch(error=>{el("notice").textContent=error.message;});
     }
     el("paired").hidden=false; el("settings").hidden=false; el("pair").hidden=true; el("status").textContent=""; render(data.sessions);
+    nextRefresh=Date.now()+(data.sessions.some(session=>!session.ended) ? 10000 : 60000);
   } catch { el("status").textContent="Connection lost. Check your internet connection and try again."; }
   finally {loading=false;}
 }
@@ -230,5 +237,5 @@ el("notifications").onclick=async()=>{
     await post("/notifications",subscription); el("notice").textContent="Notifications enabled for completed conversations.";
   } catch(error){el("notice").textContent=error.message;}
 };
-void refresh(); setInterval(()=>{if(!document.hidden) void refresh();},3000);
+void refresh(); setInterval(()=>{if(!document.hidden && Date.now()>=nextRefresh) void refresh();},3000);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden) void refresh();});

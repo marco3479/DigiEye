@@ -94,6 +94,8 @@ The backend serves one development user with one shared pairing token and one se
 
 On the Motorola, **Tools → Conversations** shows speech transcriptions, selected phone receipts and local confirmation prompts. The development Mac keeps the latest 30 conversations in private storage at `server/.env-companion/history.json`. It receives text during live sessions. Speech recognition can mishear words, and a provider transcript can include words interrupted during playback. There is no conversation audio archive. Memos are a separate feature.
 
+For an isolated USB development backend, `DIGIEYE_COMPANION=loopback` serves the browser companion on the Mac loopback interface using the port in that backend's private companion network configuration plus one. Forward that browser port to the development handset with ADB reverse to open it there too. In the app, **Setup → Admin companion** and **Tools → Conversations** open the same pairing screen. Choose new conversations or include saved conversations, then enter the five-minute code in the browser. The development browser uses its own cookie and the development backend's own history.
+
 To start the companion on this Mac, run the following from the project root. Use the Mac’s Wi-Fi network interface for the first command. The standalone home build uses this HTTPS listener for paired phone requests.
 
 ```sh
@@ -135,3 +137,7 @@ The Play build uses `com.digieye.family` alongside the pilot package `com.digiey
 For the first transfer, copy the **app signing key certificate SHA-256** from Play Console → App integrity. Build the in-place pilot APK with `-PdigieyePlayCertificate=FINGERPRINT` in addition to the existing cloud pilot flags. Install the pilot update preserving data, then install the private Play test on the same phone. In the original app use **Phone setup → Device pairing → Transfer to Play edition**, then **Copy setup**. End any active recording or conversation first. The old app checks the installed recipient's signing identity before granting temporary access to the on-device transfer. Audio, transcripts, notes, files, memories and cloud pairing stay on the handset. Turn off the old wake listener, grant Android permissions to the Play edition and enable hands-free there. Verify playback, voice and a prior conversation before retiring the original. Enable auto-update on DigiEye's Play Store page.
 
 Register `/oauth/gmail`, `/oauth/google` and `/oauth/x` on your deployment origin as OAuth callback paths for the applicable clients. Google Docs needs its own sign-in for files created with DigiEye. Cloud coding currently uses OpenAI’s hosted sample workspace. Its latest session reference survives function restarts.
+
+## Publish updates through pull requests
+
+Start a branch from the latest public `main`. When moving changes from a development checkout that contains device or pilot data, copy only the files needed for the update into a clean checkout of the public repository. Keep keys, personal recordings, transcripts, and deployment settings in private storage. Inspect the complete staged diff, including new files and binary metadata, and run a local secret scan before pushing the branch. Run the checks above, then open a pull request against `main` and record what passed and what still needs device testing.

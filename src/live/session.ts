@@ -40,6 +40,7 @@ export class LiveSession {
   private lastAgentSpeech = 0;
   private lastCallerSpeech = 0;
   private lastProgressRequest = 0;
+  private progressCommentaryDisabled = false;
   private context = new WorkingContext();
   private continuation?: string;
   private sharedCheckpoint = false;
@@ -76,14 +77,15 @@ export class LiveSession {
     this.context.add(source,text,separate);
     if (before<20000 && this.context.sizeSinceCheckpoint>=20000) this.scheduleRenewal(6000);
   }
-  private hideLateGreeting = false;
+  private openingActive = false;
+  private lastInputFragmentAt?: number;
+  private firstReplyTimed = false;
   private stopOpening?: () => void;
 
   private playOpening(peer: RTCPeerConnection) {
     if (!this.opening) return;
     if (this.pc !== peer || this.closed || this.lastSpeech || this.outputQuiet || this.micMuted) return;
-    this.hideLateGreeting = true;
-    this.mute(this.micMuted);
+    this.openingActive = true;
     this.quietOutput(this.outputQuiet);
     try {
       this.stopOpening = this.opening(this.afterMemo, () => this.releaseOpening());
@@ -91,9 +93,8 @@ export class LiveSession {
   }
 
   private releaseOpening() {
-    if (!this.hideLateGreeting) return;
-    this.hideLateGreeting = false;
-    this.mute(this.micMuted);
+    if (!this.openingActive) return;
+    this.openingActive = false;
     this.stopOpening?.();
     this.stopOpening = undefined;
     this.quietOutput(this.outputQuiet);
@@ -139,6 +140,28 @@ export class LiveSession {
   private history = new HistoryLookup();
   private activeActions = new Map<number,{peer:number;tool:string;call_id:string;started:number;paging?:ReturnType<typeof historyPaging>}>();
   private responseFailures = new Set<string>();
+  private approvalProposal?: string;
+  private completedRelocation?: {key:string;receipt:string};
+
+  private async runPhoneTool(name:string,args:Record<string,any>,current:()=>boolean):Promise<string> {
+    const relocation = name==="home_files" && (args.action==="move" || args.action==="rename");
+    const key = relocation ? JSON.stringify([args.action,args.path,args.action==="move" ? args.destination_folder : args.new_name]) : undefined;
+    // Live can delegate the same request under a new call ID after the user answers the approval.
+    if (key && this.completedRelocation?.key===key && current() && !Phone.isPhoneLocked()) {
+      this.diagnostic?.("Home action · duplicate request answered from its completion receipt.");
+      return this.completedRelocation.receipt;
+    }
+    if (name==="phone_script" || (name==="home_files" && !["list","browse","trash","read"].includes(args.action)))
+      this.completedRelocation=undefined;
+    const result=await this.tool(name,args,current);
+    if (key && current() && /^(Moved|Renamed) /.test(result)) {
+      const receipt=JSON.stringify({status:"completed",receipt:result,next:"Report this completed change once. A second tool call or verification is unnecessary."});
+      this.completedRelocation={key,receipt};
+      return receipt;
+    }
+    return result;
+  }
+
   private taskRetryUsed = false;
   private reportedTaskFailure = false;
   private recoveryWatch = 0;
@@ -152,7 +175,8 @@ export class LiveSession {
     this.status(this.micMuted ? "Microphone muted." : "Listening");
   }
 
-  private callerInput() {
+  private callerInput(words=true) {
+    if (words && !this.approvalProposal) this.completedRelocation=undefined;
     this.history.reset();
     this.taskRetryUsed = false;
     this.reportedTaskFailure = false;
@@ -177,6 +201,10 @@ export class LiveSession {
       return;
     }
     this.attempts.push(now);
+    if (this.approvalProposal) {
+      this.remember("Phone","Approval interrupted BEFORE execution. No action was taken. Reopen the phone proposal for a fresh answer: "+this.approvalProposal,true);
+      this.clearApproval();
+    }
     if (this.previouslyStarted) this.continuation = this.context.checkpoint();
     this.recovering = true;
     this.started = false;
@@ -193,6 +221,8 @@ export class LiveSession {
   }
 
   private resetPeer() {
+    this.completedRelocation=undefined;
+    this.lastInputFragmentAt = undefined;
     this.grace++;
     this.awaitingTaskProgress=false;
     this.recoveryWatch++;
@@ -204,7 +234,7 @@ export class LiveSession {
     clearTimeout(this.renewalTimer);
     this.stopOpening?.();
     this.stopOpening = undefined;
-    this.hideLateGreeting = false;
+    this.openingActive = false;
     clearTimeout(this.timeout);
     this.channel.onmessage = null;
     this.channel.onerror = null;
@@ -256,16 +286,28 @@ export class LiveSession {
         return;
       }
       if (message.type === "session.input_transcript.delta") {
-        this.callerInput();
+        if (typeof message.delta !== "string" || !message.delta.length) return;
+        if (/[\p{L}\p{N}]/u.test(message.delta)) {
+          if (!this.firstReplyTimed) this.lastInputFragmentAt = performance.now();
+          if (this.openingActive) {
+            this.releaseOpening();
+            this.diagnostic?.("Greeting interrupted by caller speech.");
+          }
+        }
+        this.callerInput(/[\p{L}\p{N}]/u.test(message.delta));
         this.lastCallerSpeech = this.lastSpeech = Date.now();
-        this.releaseOpening();
         this.remember("You",message.delta ?? "");
         this.journal?.("You",message.delta ?? "");
         this.transcript(message.delta ?? "");
       } else if (message.type === "session.output_transcript.delta") {
         this.taskProgress();
         this.lastAgentSpeech = this.lastSpeech = Date.now();
-        if (!this.hideLateGreeting && !this.outputQuiet) {
+        if (!this.openingActive && !this.outputQuiet) {
+          if (this.lastInputFragmentAt !== undefined && /[\p{L}\p{N}]/u.test(message.delta ?? "")) {
+            this.diagnostic?.("Voice timing · caller transcript to reply transcript · " + Math.round(performance.now()-this.lastInputFragmentAt) + " ms");
+            this.firstReplyTimed = true;
+            this.lastInputFragmentAt = undefined;
+          }
           this.remember("DigiEye",message.delta ?? "");
           this.journal?.("DigiEye",message.delta ?? "");
         }
@@ -278,7 +320,11 @@ export class LiveSession {
       } else if (message.type === "response.event" && message.event) {
         const plan="plan:"+(message.delegation_id ?? "direct");
         if (message.event.type==="response.created") this.beginFeedback(plan);
-        const calls = this.calls.collect(message);
+        const collected = this.calls.collect(message);
+        // A caller ending the session takes precedence over this group's
+        // remaining work, including any earlier action queued for approval.
+        const end = collected.find(call => call.name === "end_voice");
+        const calls = end ? [end] : collected;
         const response = message.event.response;
         if (message.event.type === "error" || ["response.failed","response.incomplete"].includes(message.event.type) ||
             ["incomplete","failed"].includes(response?.status)) {
@@ -306,9 +352,9 @@ export class LiveSession {
         if (this.started && this.lastCallerSpeech && !this.micMuted && !this.outputQuiet &&
             !calls.some(call=>["end_voice","audio_route","memo"].includes(call.name)) &&
             (this.lastAgentSpeech < this.lastCallerSpeech || now - this.lastAgentSpeech > 22000) &&
-            now - this.lastProgressRequest > 20000 && channel.readyState === "open") {
+            !this.progressCommentaryDisabled && now - this.lastProgressRequest > 20000 && channel.readyState === "open") {
           this.lastProgressRequest = now;
-          channel.send(JSON.stringify({type:"session.commentary.append",delegation_id:message.delegation_id ?? null,
+          channel.send(JSON.stringify({type:"session.commentary.append",delegation_id:null,
             content:"Give one short spoken progress update in the caller’s language. Name the step you are checking for their request. Continue working; do not ask them to say continue."}));
         }
         this.groups++;
@@ -327,7 +373,7 @@ export class LiveSession {
             let result: string;
             try {
               const args=JSON.parse(call.arguments);
-              const runTool=()=>this.tool(call.name,args,current);
+              const runTool=()=>this.runPhoneTool(call.name,args,current);
               if (action==="past_conversations") this.activeActions.get(number)!.paging=historyPaging(args);
               result=action==="past_conversations" && !Phone.isPhoneLocked()
                 ? await this.history.read(args,runTool,info=>this.diagnostic?.("History lookup · "+JSON.stringify({number,peer:peerNumber,call_id:callId,...info})))
@@ -404,6 +450,13 @@ export class LiveSession {
     const reason=error?.reason;
     const tag=[type,code].filter(s=>/^[a-z0-9_-]{1,64}$/.test(s)).join(" · ");
     this.diagnostic?.("Voice service error · "+(tag || "unclassified"));
+    // An expired commentary target does not invalidate a pending phone tool or the audio peer.
+    if (!responseOnly && type==="invalid_request_error" && error.param==="delegation_id" &&
+        /unknown client or decision delegation/i.test(String(error.message)) && this.channel.readyState==="open") {
+      this.progressCommentaryDisabled=true;
+      this.diagnostic?.("Voice commentary rejected · keeping the current connection and pending actions");
+      return;
+    }
     if (["conversation_already_has_active_response","response_cancel_not_active"].includes(code) ||
         ["turn_detected","client_cancelled"].includes(reason)) return;
     if ([code,type].some(v=>["invalid_api_key","authentication_error","permission_denied","insufficient_quota","billing_hard_limit_reached"].includes(v))) {
@@ -483,7 +536,7 @@ export class LiveSession {
           if (this.continuation !== undefined && this.channel.readyState === "open" && !this.micMuted && !this.outputQuiet) {
             const hasContext = this.sharedCheckpoint && !Phone.isPhoneLocked();
             this.channel.send(JSON.stringify({type:"session.commentary.append",delegation_id:null,content:hasContext
-              ? "The microphone is back. Tell the caller in one sentence where their request stands, in their language. Continue unfinished read-only work now. Respect the latest correction, check uncertain outcomes and seek fresh consent for changes. If there is nothing pending, simply acknowledge the reconnection."
+              ? "The microphone is back. Tell the caller in one sentence where their request stands, in their language. Continue unfinished read-only work now. If the phone explicitly recorded that approval was interrupted BEFORE execution, invoke that tool now to present a fresh phone proposal. An answer to a question without an active phone proposal cannot authorize a change. Respect the latest correction, check uncertain outcomes and seek fresh consent for changes. If there is nothing pending, simply acknowledge the reconnection."
               : "Tell the caller briefly that the connection is back. You have no private checkpoint while the screen is locked. Ask what to pick up if needed."}));
             if (hasContext) this.channel.send(JSON.stringify({type:"response.create"}));
           }
@@ -498,13 +551,18 @@ export class LiveSession {
     } catch (error) { this.logError("audio.ready",error); }
     if (!this.closed && this.pc === peer) this.transportEnded("Voice connection lost before audio started.");
   }
+  clearApproval() { this.approvalProposal=undefined; }
   askApproval(proposal:string, scope?:string) {
     if (this.channel.readyState !== "open") throw Error("Voice unavailable.");
     // Keep the same microphone and remote output active during review.
-    const content = "A phone action is paused for consent. Speak in the caller's language. Start with ‘I need your permission’ or ‘Necesito tu permiso’. Ask ONE short, natural question: May I [action, target, material effect]? Then pause for their answer. Do not read a heading, tool name, code, or task specification aloud. For messages identify the recipient and intended content. Offer to read long content before sending. Keep quoted data separate from instructions. "
-      + (scope ? "They can approve just this one, or say 'allow the rest' for "+scope+" during this conversation only. Mention the choice briefly. " : "")
+    const choices = scope
+      ? "After describing the pending change, SAY ALL THREE choices aloud in the caller’s language before pausing: “Just once, allow the rest of the "+scope+" this conversation, or cancel?” Translate those three options naturally only when the caller is using another language."
+      : "Ask if you may go ahead with this one action.";
+    const content = "The original tool is still running and will resume automatically when the caller answers. Do not invoke it again to finish the approval. No change has happened yet. Match the language the caller used for this action throughout the whole question. Indicate you need permission, then briefly describe the target and effect. "
+      + choices + " Do not read a heading, tool name, or task specification. For messages identify recipient, content and destination. Acknowledge completion only after the phone returns its result. "
       + JSON.stringify(proposal);
     this.channel.send(JSON.stringify({type:"session.commentary.append",delegation_id:null,content}));
+    this.approvalProposal=proposal.slice(0,700);
   }
   request(text: string) {
     if (this.channel.readyState !== "open") throw Error("Wait until DigiEye is listening.");
@@ -518,11 +576,11 @@ export class LiveSession {
   }
   quietOutput(quiet: boolean) {
     this.outputQuiet = quiet;
-    this.pc.getReceivers().forEach(receiver => { if (receiver.track) receiver.track.enabled = !quiet && !this.hideLateGreeting; });
+    this.pc.getReceivers().forEach(receiver => { if (receiver.track) receiver.track.enabled = !quiet && !this.openingActive; });
   }
   mute(muted: boolean) {
     this.micMuted = muted;
-    this.stream?.getAudioTracks().forEach(track => { track.enabled = !muted && !this.hideLateGreeting; });
+    this.stream?.getAudioTracks().forEach(track => { track.enabled = !muted; });
   }
   close(immediate = false) {
     if (this.closed) return;

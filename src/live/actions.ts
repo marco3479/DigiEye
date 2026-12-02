@@ -1,5 +1,6 @@
 import { Alert, PermissionsAndroid as P } from "react-native";
 import Phone from "../../modules/accessibility-capture";
+import { accessGroups } from "./access";
 import { lesson } from "./help";
 import { editNote, NoteCommand, storeTranscript } from "./notes";
 
@@ -26,14 +27,11 @@ export async function microphone() {
   if (await P.check(P.PERMISSIONS.RECORD_AUDIO)) return true;
   return (await P.request(P.PERMISSIONS.RECORD_AUDIO)) === P.RESULTS.GRANTED;
 }
-let permissionRequests = 0;
-export function awaitingPermission() { return permissionRequests > 0; }
-async function permission(value: Parameters<typeof P.request>[0]) {
+async function permission(value: Parameters<typeof P.check>[0]) {
   if (await P.check(value)) return;
-  permissionRequests++;
-  try {
-    if (await P.request(value) !== P.RESULTS.GRANTED) throw Error("Permission was declined. You can change it in Android settings.");
-  } finally { permissionRequests--; }
+  const group = accessGroups.find(group => group.permissions.some(item => item === value));
+  const location = group ? "Phone tasks → " + group.label : "Phone tasks";
+  throw Error("Android permission needed. In DigiEye Setup, open " + location + " and allow access, then try again.");
 }
 const pendingTranscripts = new Map<string,Promise<string>>();
 export function refineMemo(id:string) {
@@ -67,22 +65,44 @@ export async function transcribe(current: () => boolean, review: RequestReview =
     return current() ? notes({transcript:text}) : "Transcript saved with the recording.";
   } catch (error) { if (error instanceof Error && error.message==="No speech was transcribed.") return error.message; throw error; }
 }
-export async function runTool(name: string, a: Record<string, any>, current: () => boolean, record: (seconds?:number) => Promise<string>, review: RequestReview = approve, handsFree = false, timing?:(summary:string)=>void): Promise<string> {
+export async function runTool(name: string, a: Record<string, any>, current: () => boolean, record: (seconds?:number) => Promise<string>, review: RequestReview = approve, handsFree = false, timing?:(summary:string)=>void, placeCall?:(args:Record<string,any>)=>Promise<string>): Promise<string> {
   const native = (op: string, args = a) => {
     if (!current()) throw Error("Session ended.");
     return Phone.phoneAction(op, JSON.stringify(args));
   };
   const locked = Phone.isPhoneLocked();
   const newContent = handsFree && ((name === "memo" && a.action === "record") || (name === "note" && a.action === "create"));
-  if (locked && !newContent && !["web_lookup","weather","phone_script","audio_route","battery","device_api","help"].includes(name)) {
+  if (locked && !newContent && !["web_lookup","weather","phone_script","message_announcements","audio_route","battery","device_api","help"].includes(name)) {
     return "Unlock the phone to use that device or personal-data action. While locked, you can ask for news, change the audio output, dictate a new note, or record a new memo with hands-free enabled.";
   }
   switch (name) {
+    case "message_announcements": {
+      if (!current()) return "Session ended.";
+      if (a.action === "pause" && (!Number.isSafeInteger(a.minutes) || a.minutes < 1 || a.minutes > 2147483647)) return "Ask how many minutes to pause.";
+      return Phone.messageAnnouncementControl(a.action, a.action === "pause" ? a.minutes : 0);
+    }
     case "memory": return native("memory");
     case "device_api": return native("device_api");
     case "battery": return native("battery");
+    case "group_ringtone": {
+      await permission(P.PERMISSIONS.READ_CONTACTS);
+      const plan = JSON.parse(await native("ringtone_group_prepare"));
+      if (plan.members.length) {
+        const detail = "Set " + plan.tone + " for " + plan.members.length + " named phone contacts." +
+          (plan.protectedTone ? " Keep " + plan.protectedTone + " for " + plan.protectedCount + "." : "") +
+          " Already assigned: " + plan.already + ". Skipped: " + plan.skipped + ". Keep the phone default.";
+        if (!await review("Change contact ringtones?", detail) || !current() || Phone.isPhoneLocked()) return "Cancelled.";
+        await permission(P.PERMISSIONS.WRITE_CONTACTS);
+        if (!current() || Phone.isPhoneLocked()) return "Cancelled.";
+      }
+      return native("ringtone_group_apply", plan);
+    }
     case "ringtones": {
       if (a.action==="list") return native("ringtone_list");
+      if (a.action==="check") {
+        await permission(P.PERMISSIONS.READ_CONTACTS);
+        return native("ringtone_check");
+      }
       if (a.action!=="assign") return "Unknown ringtone action.";
       await permission(P.PERMISSIONS.READ_CONTACTS);
       const plan=JSON.parse(await native("ringtone_prepare"));
@@ -110,7 +130,7 @@ export async function runTool(name: string, a: Record<string, any>, current: () 
     case "web_lookup": return Phone.liveRequest("lookup", JSON.stringify({query:a.query}));
     case "phone_script": {
       const {runPhoneScript} = await import("./phoneScript");
-      return runPhoneScript(a.code,current,(tool,args)=>runTool(tool,args,current,record,review,handsFree),timing);
+      return runPhoneScript(a.code,current,(tool,args)=>runTool(tool,args,current,record,review,handsFree,timing,placeCall),timing);
     }
     case "phone_access": return (await import("./access")).capabilityReport(handsFree);
     case "audio_route":
@@ -118,15 +138,25 @@ export async function runTool(name: string, a: Record<string, any>, current: () 
       return Phone.voiceAudioRoute(a.action);
     case "help": return lesson(a.topic,Phone.assistantName?.() ?? "Digi");
     case "home_files":
-      if (["delete","restore","rename","replace_file"].includes(a.action)) {
+      if (a.action === "rename") {
+        if (typeof a.path !== "string" || !a.path.trim() || typeof a.new_name !== "string" || !a.new_name.trim())
+          return "Ask which Home item to rename and what its new name should be.";
+        if (a.new_name.startsWith("."))
+          return "Nothing was renamed. DigiEye Home does not allow names starting with a dot. Ask which name the caller intended before retrying.";
+        if (a.new_name !== a.new_name.trim() || /[\/\\\x00-\x1f\x7f]/.test(a.new_name))
+          return "Nothing was renamed. Ask for one name without a slash, control character or surrounding spaces.";
+        if (!current() || Phone.isPhoneLocked()) return "Cancelled.";
+        return native(name);
+      }
+      if (["delete","restore","replace_file"].includes(a.action)) {
         const paths:unknown[] = a.action === "delete" ? (a.paths ?? [a.path]) : [a.path];
         if (!Array.isArray(paths) || !paths.length || paths.length>32 ||
             paths.some(path => typeof path !== "string" || !path.trim()) ||
             (paths.length>1 && a.action!=="delete") || new Set(paths).size!==paths.length) return "Give distinct, exact Home paths for this operation.";
         const plan = a.action==="delete" ? "Move to Recently deleted, including folder contents: "+paths.join(", ")+". You can restore these items."
-          : a.action==="rename" ? "Rename "+a.path+" to "+a.new_name+"."
           : a.action==="replace_file" ? "Replace the contents of "+a.path+"." : "Restore "+a.path+" to its original location.";
-        if (!await review("Change DigiEye Home?",plan,undefined,"Home edits") || !current() || Phone.isPhoneLocked()) return "Cancelled.";
+        const scope = a.action==="delete" ? "Home deletions" : a.action==="restore" ? "Home restores" : "file replacements";
+        if (!await review("Change DigiEye Home?",plan,plan,scope) || !current() || Phone.isPhoneLocked()) return "Cancelled.";
         const receipts:string[]=[];
         for (const path of paths) {
           if (!current() || Phone.isPhoneLocked()) {receipts.push("Stopped before "+path+".");break;}
@@ -211,11 +241,17 @@ export async function runTool(name: string, a: Record<string, any>, current: () 
         return "Ask for the text message body before presenting it for review.";
       }
       const contactName = /^[+0-9() .-]+$/.test(a.recipient) ? undefined : a.recipient;
+      if (a.channel === "call") await permission(P.PERMISSIONS.CALL_PHONE);
       if (contactName) await permission(P.PERMISSIONS.READ_CONTACTS);
       const number = await native("resolve");
+      if (!current()) return "Voice connection changed before approval. The action did not start.";
       const detail = (address: string) => [contactName, address, a.message].filter(Boolean).join(". ");
       if (!await review(a.channel === "call" ? "Place call?" : a.channel === "sms" ? "Send text message?" : "Open WhatsApp draft?", detail(number), [contactName, "Phone number. " + spokenNumber(number), a.message && "Message. " + a.message].filter(Boolean).join(". ")) || !current()) return "Cancelled.";
-      if (a.channel !== "whatsapp") await permission(a.channel === "call" ? P.PERMISSIONS.CALL_PHONE : P.PERMISSIONS.SEND_SMS);
+      if (a.channel === "sms") await permission(P.PERMISSIONS.SEND_SMS);
+      if (a.channel === "call" && placeCall) {
+        if (!current() || Phone.isPhoneLocked()) return "Call cancelled before dialing.";
+        return placeCall({...a,number});
+      }
       return native(name, { ...a, number });
     }
     case "memo":

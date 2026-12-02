@@ -65,9 +65,9 @@ class AudioCues {
     fun playWorkFeedback(phase:String) {
         if (!shouldPlay("full")) return
         when (phase) {
-            "working" -> playWarm(430.0,120,30,65,pitchRise=56.0,amplitude=0.18,conversation=true)
-            "pulse" -> playWarm(435.0,85,25,50,amplitude=0.13,conversation=true)
-            "returned" -> playWarm(540.0,145,25,80,pitchRise=-85.0,amplitude=0.18,conversation=true)
+            "working" -> playWarm(430.0,120,30,65,pitchRise=56.0,amplitude=0.18)
+            "pulse" -> playWarm(435.0,85,25,50,amplitude=0.13)
+            "returned" -> playWarm(540.0,145,25,80,pitchRise=-85.0,amplitude=0.18)
         }
     }
 
@@ -79,18 +79,25 @@ class AudioCues {
         playWarm(baseFreq = 480.0, durationMs = 130, attackMs = 15, decayMs = 60, amplitude = 0.35)
     }
 
+    fun playMicTone(muted: Boolean) {
+        if (!shouldPlay("minimal")) return
+        val start = if (muted) 620.0 else 400.0
+        playWarm(start, 180, 15, 65, pitchRise = if (muted) -220.0 else 220.0,
+            amplitude = 0.48)
+    }
+
     fun playStartTone() {
         if (!shouldPlay("minimal")) return
-        playWarm(392.0,145,12,55,amplitude=0.58,conversation=true)
+        playWarm(392.0,145,12,55,amplitude=0.58)
         Thread.sleep(45)
-        playWarm(659.25,215,15,85,amplitude=0.62,conversation=true)
+        playWarm(659.25,215,15,85,amplitude=0.62)
     }
 
     fun playFarewellTone() {
         if (!shouldPlay("minimal")) return
-        playWarm(587.33, 175, attackMs = 15, decayMs = 65, amplitude = 0.62, conversation=true)
+        playWarm(587.33, 175, attackMs = 15, decayMs = 65, amplitude = 0.62)
         Thread.sleep(45)
-        playWarm(392.0, 265, attackMs = 15, decayMs = 110, amplitude = 0.58, conversation=true)
+        playWarm(392.0, 265, attackMs = 15, decayMs = 110, amplitude = 0.58)
     }
 
     /** Low warm wobble — something went wrong */
@@ -109,9 +116,9 @@ class AudioCues {
     /** Distinct urgent two-note cue for an incoming call */
     fun playIncomingCallTone() {
         if (!shouldPlay("minimal")) return
-        playWarm(baseFreq = 720.0, durationMs = 140, attackMs = 15, decayMs = 50, amplitude = 0.42)
+        playWarm(baseFreq = 720.0, durationMs = 140, attackMs = 15, decayMs = 50, amplitude = 0.42, usage = AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
         Thread.sleep(50)
-        playWarm(baseFreq = 960.0, durationMs = 180, attackMs = 15, decayMs = 70, amplitude = 0.46)
+        playWarm(baseFreq = 960.0, durationMs = 180, attackMs = 15, decayMs = 70, amplitude = 0.46, usage = AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
     }
 
     /** Barely audible warm breath for waiting indicator */
@@ -174,7 +181,7 @@ class AudioCues {
         vibratoHz: Double = 0.0,
         vibratoDepth: Double = 0.0,
         amplitude: Double = 0.45,
-        conversation: Boolean = false
+        usage: Int = AudioAttributes.USAGE_VOICE_COMMUNICATION
     ) {
         try {
             val numSamples = SAMPLE_RATE * durationMs / 1000
@@ -237,7 +244,7 @@ class AudioCues {
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(if (conversation) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                        .setUsage(usage)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                         .build()
                 )
@@ -252,6 +259,7 @@ class AudioCues {
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
 
+            context?.let { com.digieye.accessibility.DigiEyeOutput.device(it) }?.let { track.setPreferredDevice(it) }
             track.write(buffer, 0, buffer.size)
             track.play()
             Thread.sleep(durationMs.toLong() + 15)

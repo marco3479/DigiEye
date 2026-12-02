@@ -22,7 +22,7 @@ export class ReviewGate {
   }
 }
 
-export type Review = { title: string; detail: string; spokenDetail?: string; scope?: ReviewScope; finish: (approved: boolean) => void };
+export type Review = { title: string; detail: string; spokenDetail?: string; scope?: ReviewScope; finish: (decision: boolean | "interrupted") => void };
 
 export function endsHandsFree(text: string): boolean {
   const words = text.toLowerCase().replace(/[.,!?]/g, "").replace(/[-\s]+/g, " ").trim();
@@ -35,16 +35,32 @@ export function endsVoice(text: string, name="Digi"): boolean {
   const address=fold(name);
   const aliases=address==="digi" ? ["digi","diggy","diggie","digit","dg","d g","did gee"] :
     address==="moto" ? ["moto","motto","mo toe","mow toe"] : [address];
-  const farewell=phrase.replace(/^(?:(?:all right|alright|okay|ok|thanks|thank you|then|well|gracias|bueno) )+/,"")
+  // Live may include an entire prior request before a separate addressed
+  // goodbye. Only use that last sentence if it stands on its own and the
+  // surrounding words do not introduce quoted or dictated content.
+  if (/["“«]/.test(text) || /[?¿]\s*$/.test(text)) return false;
+  const segments=fold(text).split(/[.!?]+/).map(part=>part.trim()).filter(Boolean);
+  const last=segments.at(-1)?.replace(/[^a-z0-9\p{L}]+/gu," ").trim() ?? "";
+  const addressed=aliases.some(alias=>["bye","goodbye","bye bye","adios","hasta luego","chau","chao"]
+    .some(word=>last===word+" "+alias || last===word+alias));
+  const quoted=/\b(?:say|saying|said|says|write|dictate|dictation|quote|repeat|spell|type|text|send|message|note|translate|phrase|title|escribe|dicta|repite|di|decir|mensaje|nota|frase)\b/.test(phrase);
+  const politeEnding=phrase.match(/\b(?:thanks|thank you|gracias) ((?:goodbye|bye|adios|chau|chao|hasta luego) .+)$/)?.[1];
+  const closingTurn = !quoted && segments.length > 1 && addressed ? last : !quoted && politeEnding ? politeEnding : phrase;
+  const farewell=closingTurn.replace(/^(?:(?:all right|alright|okay|ok|perfect|perfecto|thanks|thank you|that s all set|that s all|thats all set|we re done|all set|then|well|gracias|listo|eso es todo|bueno) )+/,"")
     .replace(/ (?:please|thanks|thank you|gracias)$/,"");
   if (["bye","bye bye","goodbye","adios","hasta luego","chao","chau"].includes(farewell)) return true;
   if (aliases.some(alias=>["bye","by","buy","goodbye","bye bye","adios","hasta luego","chao","chau"]
-    .some(word=>farewell===word+" "+alias || farewell===word+alias))) return true;
+    .some(word=>farewell===word+" "+alias || farewell===word+alias || farewell===word+" "+alias+" "+word+" "+alias))) return true;
   if (["microphone off","stop listening","and the voice session now"].includes(phrase)) return true;
   return /^(?:please )?(?:end|close|stop) (?:the |this |my )?(?:voice |live )?session(?: now)?(?: please)?$/.test(phrase);
 }
 
-export type ReviewScope = "contact edits" | "file moves" | "draft edits" | "sound picker changes" | "Home edits" | "cloud coding steps";
+export type ReviewScope = "contact edits" | "file moves" | "draft edits" | "sound picker changes" | "Home deletions" | "Home restores" | "file replacements" | "cloud coding steps";
+const spanishLabels:Record<ReviewScope,string>={
+  "file moves":"movimientos de archivos","contact edits":"cambios de contactos","draft edits":"cambios de borradores",
+  "sound picker changes":"cambios de sonido","Home deletions":"eliminaciones de archivos",
+  "Home restores":"restauraciones de archivos","file replacements":"reemplazos de archivos","cloud coding steps":"pasos de programación",
+};
 function normalizedAnswer(text:string) {
   return text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"")
     .replace(/[.,!¡¿]/g," ").replace(/\s+/g," ").trim();
@@ -54,16 +70,26 @@ function normalizedAnswer(text:string) {
 // Questions, qualifiers and new requests stay in the conversation.
 export function reviewAnswer(text: string): boolean | undefined {
   const phrase = normalizedAnswer(text);
-  if (phrase === "just this one" || phrase === "solo esta vez") return true;
+  if (phrase === "yes please" || phrase === "just this one" || ["solo esta vez","solo una vez","once","just once","allow once","allow this once","this one"].includes(phrase)) return true;
   if (phrase.includes("?") || phrase==="por favor") return;
   if (/^(?:no|no gracias|no thanks|cancel(?: action| it)?|cancelalo|cancela(?: eso)?|mejor no|espera|wait|stop|never mind|not now|ahora no)$/.test(phrase) ||
       /^(change |instead |do not |don't |no[, ]|mejor cambia )/.test(phrase)) return false;
   if (/^(?:(?:yes|yeah|yep|okay|ok|sure|absolutely|go for it|please do|go ahead|do it|sounds good|that.s right|confirm action|si|dale|adelante|claro|hazlo|hagalo|hacelo|procede|proceda|autorizado|por favor|es correcto|de acuerdo|esta bien)(?: |$))+$/.test(phrase)) return true;
 }
 
-export function approveGroup(text:string) {
-  if (/^(?:(?:yes|yeah|okay|ok|si|dale) )?(?:go ahead with the rest|approve the rest|allow the rest|all of them|all of those|do the rest|for the rest of this session|todos estos|haz el resto|si a todo)$/.test(normalizedAnswer(text))) return true;
-  return /^(?:(?:yes|si|okay|ok|dale) )?(?:(?:yes to all|allow (?:the rest|these changes|all of these))(?: for this (?:conversation|session))?|(?:permite|permita|autoriza|aprueba) (?:el resto|estos cambios|todos estos cambios)(?: por esta (?:sesion|conversacion))?)$/.test(normalizedAnswer(text));
+export function approveGroup(text:string, scope?:ReviewScope) {
+  const answer = normalizedAnswer(text);
+  if (["the rest","el resto","allow similar actions for this conversation","permite el resto por esta conversacion"].includes(answer)) return true;
+  if (scope) {
+    const label=scope.toLowerCase();
+    const choice=answer.replace(/^(yes|yeah|okay|ok|si|dale) /,"");
+    const english=choice.replace(/ (?:for |in )?this (?:conversation|session)$/,"");
+    if ((english!==choice && english==="allow "+label) || english==="allow the rest of the "+label || english==="allow all "+label) return true;
+    const spanish=choice.replace(/ (?:en|por|durante) esta (?:conversacion|sesion)$/,"").replace(/^(?:permite|autoriza) el resto de (?:los |las )?/,"");
+    if (spanish!==choice && /^(?:permite|autoriza) el resto de /.test(choice) && spanish===normalizedAnswer(spanishLabels[scope])) return true;
+  }
+  if (/^(?:(?:yes|yeah|okay|ok|si|dale) )?(?:go ahead with the rest|approve the rest|allow the rest|all of them|all of those|do the rest|for the rest of this session|todos estos|haz el resto|si a todo)$/.test(answer)) return true;
+  return /^(?:(?:yes|si|okay|ok|dale) )?(?:(?:yes to all|allow (?:the rest|these changes|all of these))(?: for this (?:conversation|session))?|(?:permite|permita|autoriza|aprueba) (?:el resto|estos cambios|todos estos cambios)(?: por esta (?:sesion|conversacion))?)$/.test(answer);
 }
 
 export function routeCommand(text: string): "earpiece"|"speaker"|undefined {

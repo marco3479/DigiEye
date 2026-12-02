@@ -25,7 +25,8 @@ class AccessibilityCaptureModule : Module() {
     private val handsFreeEvents: (String, String) -> Unit = { kind, detail ->
         sendEvent("onHandsFree", mapOf("kind" to kind, "detail" to detail))
     }
-    private val output = VoiceOutput()
+    private val output by lazy { VoiceOutput(requireNotNull(appContext.reactContext).applicationContext) }
+    private val greeting = VoiceGreeting()
     private val cues by lazy { com.digieye.voice.AudioCues().apply { context = appContext.reactContext } }
     private val voiceAudio by lazy { ConversationAudio(requireNotNull(appContext.reactContext).applicationContext) }
     private val phone by lazy { LivePhone(requireNotNull(appContext.reactContext).applicationContext) }
@@ -50,7 +51,7 @@ class AccessibilityCaptureModule : Module() {
         Function("isPlayEdition") { appContext.reactContext?.packageName == "com.digieye.family" }
         AsyncFunction("transferToPlay") { beginPlayTransfer(requireNotNull(appContext.currentActivity)) }
 
-        Events("onTriggerCapture", "onPrivateAudioLost", "onHandsFree", "onMemoFinished")
+        Events("onTriggerCapture", "onPrivateAudioLost", "onHandsFree", "onMemoFinished", "onVoiceGreeting")
         AsyncFunction("enableHandsFree") {
             val activity = checkNotNull(appContext.currentActivity) { "Open DigiEye to enable hands-free." }
             if (HandsFreeService.instance?.waitingForWake == true) {
@@ -117,13 +118,11 @@ class AccessibilityCaptureModule : Module() {
         Function("setCallerVoiceNames") { enabled: Boolean ->
             checkNotNull(appContext.reactContext).getSharedPreferences("live_workspace", Context.MODE_PRIVATE).edit().putBoolean("callerVoiceNames", enabled).apply()
         }
-        Function("messageAlerts") {
-            val ctx = checkNotNull(appContext.reactContext)
-            ctx.getSharedPreferences("digieye_config", Context.MODE_PRIVATE).getBoolean("proactive_notifications_enabled", false)
-        }
-        Function("setMessageAlerts") { enabled: Boolean ->
-            checkNotNull(appContext.reactContext).getSharedPreferences("digieye_config", Context.MODE_PRIVATE)
-                .edit().putBoolean("proactive_notifications_enabled", enabled).apply()
+        Function("messageAlerts") { MessageAnnouncements.enabled(requireNotNull(appContext.reactContext)) }
+        Function("messageAlertsPausedUntil") { MessageAnnouncements.pausedUntil(requireNotNull(appContext.reactContext)).toDouble() }
+        Function("setMessageAlerts") { enabled: Boolean -> MessageAnnouncements.setEnabled(requireNotNull(appContext.reactContext), enabled) }
+        Function("messageAnnouncementControl") { action: String, minutes: Int ->
+            MessageAnnouncements.control(requireNotNull(appContext.reactContext), action, minutes)
         }
         Function("notificationAccess") {
             DigiEyeNotificationListener.isEnabled(checkNotNull(appContext.reactContext))
@@ -164,6 +163,19 @@ class AccessibilityCaptureModule : Module() {
             main.post { DigiEyeAccessibilityService.instance?.primaryChanged(enabled) }
             Unit
         }
+        Function("voiceWidgetEnabled") {
+            requireNotNull(appContext.reactContext).getSharedPreferences("live_workspace", Context.MODE_PRIVATE).getBoolean("voiceWidget", true)
+        }
+        Function("setVoiceWidgetEnabled") { enabled: Boolean ->
+            requireNotNull(appContext.reactContext).getSharedPreferences("live_workspace", Context.MODE_PRIVATE)
+                .edit().putBoolean("voiceWidget", enabled).apply()
+            main.post { DigiEyeAccessibilityService.instance?.syncVoiceWidget() }
+            Unit
+        }
+        Function("quickVoiceState") { state: String ->
+            QuickVoiceControls.state = state
+        }
+        Function("takeQuickStart") { QuickVoiceControls.takeStart() }
         Function("takeLiveShortcut") {
             val prefs = appContext.reactContext?.getSharedPreferences("live_workspace", Context.MODE_PRIVATE)
             val pending = prefs?.getBoolean("shortcut", false) == true
@@ -174,6 +186,22 @@ class AccessibilityCaptureModule : Module() {
             requireNotNull(appContext.reactContext).getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked
         }
         Function("voiceAudioRoute") { action: String -> voiceAudio.change(action) }
+        Function("startVoiceGreeting") { id: String, kind: String ->
+            val context = requireNotNull(appContext.reactContext)
+            val resource = when (kind) {
+                "memo-es" -> R.raw.memo_saved_es
+                "memo" -> R.raw.memo_saved
+                "welcome" -> R.raw.voice_welcome
+                else -> error("Unknown greeting")
+            }
+            main.post {
+                greeting.start(context, id, resource, voiceAudio.desiredOutput()) { phase, detail ->
+                    sendEvent("onVoiceGreeting", mapOf("id" to id, "phase" to phase, "detail" to detail))
+                }
+            }
+            Unit
+        }
+        Function("stopVoiceGreeting") { id: String -> main.post { greeting.stop(id) }; Unit }
         AsyncFunction("livePaired") { phone.paired() }
         AsyncFunction("liveRequest") Coroutine { path: String, input: String ->
             withContext(Dispatchers.IO) { phone.request(path, input) }
@@ -187,13 +215,13 @@ class AccessibilityCaptureModule : Module() {
         AsyncFunction("startMemo") { phone.startMemo { main.post { sendEvent("onMemoFinished", emptyMap<String, Any>()) } } }
         AsyncFunction("finishMemo") { phone.finishMemo() }
         AsyncFunction("stopMemo") { phone.stopMemo() }
-        AsyncFunction("speakAndWait") { message: String, inConversation: Boolean, promise: expo.modules.kotlin.Promise ->
-            main.post { output.say(inConversation, promise) { phone.speech(message) } }
+        AsyncFunction("speakAndWait") { message: String, _: Boolean, promise: expo.modules.kotlin.Promise ->
+            main.post { output.say(promise) { phone.speech(message) } }
         }
-        AsyncFunction("playMemo") { id: String, conversation: Boolean, promise: expo.modules.kotlin.Promise ->
+        AsyncFunction("playMemo") { id: String, _: Boolean, promise: expo.modules.kotlin.Promise ->
             try {
                 val file = phone.memoForPlayback(id)
-                output.memo(file, conversation, promise)
+                output.memo(file, promise)
             } catch (error: Exception) { promise.reject("MEMO", error.message, error) }
         }.runOnQueue(expo.modules.kotlin.functions.Queues.MAIN)
         Function("stopOutput") { main.post { output.stop() }; Unit }
@@ -201,6 +229,8 @@ class AccessibilityCaptureModule : Module() {
             when (kind) {
                 "welcome" -> cues.playStartTone()
                 "bye" -> cues.playFarewellTone()
+                "mute" -> cues.playMicTone(true)
+                "unmute" -> cues.playMicTone(false)
                 "thinking" -> cues.playThinkingTone()
                 "working", "pulse", "returned" -> cues.playWorkFeedback(kind)
                 "error" -> cues.playErrorTone()
@@ -214,11 +244,12 @@ class AccessibilityCaptureModule : Module() {
             main.post {
                 if (message.startsWith("Could not connect.") || message.startsWith("Voice connection") || message.startsWith("Voice session ended")) {
                     appContext.reactContext?.let { output.clip(it, R.raw.voice_unavailable) }
-                } else output.say(false, null) { phone.speech(message) }
+                } else output.say(null) { phone.speech(message) }
             }
             Unit
         }
         OnDestroy {
+            QuickVoiceControls.state = "idle"
             if (script.isInitialized()) script.value.close()
             if (HandsFreeService.event === handsFreeEvents) HandsFreeService.event = null
             runCatching { appContext.reactContext?.unregisterReceiver(routeReceiver) }
@@ -227,6 +258,7 @@ class AccessibilityCaptureModule : Module() {
             phone.closeMemory()
             main.post {
                 output.stop()
+                greeting.stop()
                 val service = HandsFreeService.instance
                 if (service != null && HandsFreeService.event == null && service.mode in setOf("conversation","memo")) {
                     runCatching { service.change("wake") }

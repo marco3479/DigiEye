@@ -5,23 +5,35 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 
+/** Shared by the Live screen, notification listener, and hands-free service in this process. */
+internal object DigiEyeOutput {
+    @Volatile var selectedType = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+    fun device(context: Context): AudioDeviceInfo? =
+        context.getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .firstOrNull { it.type == selectedType }
+}
+
 /** Own the communication route only for the lifetime of a DigiEye conversation. */
 @Suppress("DEPRECATION")
 internal class ConversationAudio(context: Context) {
+    private val appContext = context.applicationContext
     private val audio = context.getSystemService(AudioManager::class.java)
-    private var previousMode: Int? = null
+    private var ownsRoute = false
     private var previousSpeaker = false
     private val speaker = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
     private val earpiece = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
 
+    fun desiredOutput() = DigiEyeOutput.device(appContext)
+
     @Synchronized fun change(action: String): String {
         if (action == "end") {
-            val mode = previousMode ?: return "Voice audio released."
+            if (!ownsRoute) return "Voice audio released."
             if (Build.VERSION.SDK_INT >= 31) {
                 audio.clearCommunicationDevice()
-            } else audio.isSpeakerphoneOn = previousSpeaker
-            audio.mode = mode
-            previousMode = null
+            } else if (audio.mode != AudioManager.MODE_IN_CALL) audio.isSpeakerphoneOn = previousSpeaker
+            audio.mode = AudioManager.MODE_NORMAL
+            DigiEyeOutput.selectedType = speaker
+            ownsRoute = false
             return "Voice audio released."
         }
         if (action == "status") {
@@ -35,28 +47,22 @@ internal class ConversationAudio(context: Context) {
         }
         require(action in listOf("start", "speaker", "earpiece"))
         if (action == "start") {
-            if (previousMode != null) return change("status")
             if (audio.mode == AudioManager.MODE_IN_CALL) return "A phone call controls the audio route."
-            previousMode = audio.mode
-            previousSpeaker = audio.isSpeakerphoneOn
-            audio.mode = AudioManager.MODE_IN_COMMUNICATION
-        } else if (previousMode == null) return "Start a DigiEye conversation first."
-        if (Build.VERSION.SDK_INT >= 31) {
-            val devices = audio.availableCommunicationDevices
-            val external = devices.firstOrNull { it.type != speaker && it.type != earpiece && it.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE }
-            val target = if (action == "start" && external != null) external
-                else devices.find { it.type == if (action == "earpiece") earpiece else speaker }
-            if (target == null || !audio.setCommunicationDevice(target)) return "Android could not select that audio output."
-            return when (target.type) {
-                speaker -> "Selected speakerphone."
-                earpiece -> "Selected earpiece."
-                else -> "Selected connected audio device."
+            if (!ownsRoute) {
+                ownsRoute = true
+                previousSpeaker = audio.isSpeakerphoneOn
             }
+            audio.mode = AudioManager.MODE_IN_COMMUNICATION
+        } else if (!ownsRoute) return "Start a DigiEye conversation first."
+        val requested = if (action == "earpiece") earpiece else speaker
+        if (Build.VERSION.SDK_INT >= 31) {
+            val target = audio.availableCommunicationDevices.firstOrNull { it.type == requested }
+            if (target == null || !audio.setCommunicationDevice(target)) return "Android could not select that audio output."
+            DigiEyeOutput.selectedType = requested
+            return if (DigiEyeOutput.selectedType == speaker) "Selected speakerphone." else "Selected earpiece."
         }
-        val external = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in listOf(
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET) }
-        audio.isSpeakerphoneOn = action == "speaker" || (action == "start" && !external)
+        audio.isSpeakerphoneOn = requested == speaker
+        DigiEyeOutput.selectedType = requested
         return change("status")
     }
 }

@@ -1,0 +1,21 @@
+<resources>
+    <string name="quick_title">%1$s controls</string>
+    <string name="quick_save">Save recording</string>
+    <string name="quick_unmute">Unmute microphone</string>
+    <string name="quick_mute">Mute microphone</string>
+    <string name="quick_end">End conversation</string>
+    <string name="quick_start">Start conversation</string>
+    <string name="quick_in_call">A phone call is in progress.</string>
+    <string name="widget_talk">Talk</string>
+    <string name="widget_mute">Mute</string>
+    <string name="widget_unmute">Unmute</string>
+    <string name="widget_end">End</string>
+    <string name="widget_save">Save</string>
+    <string name="widget_call">On call</string>
+    <string name="widget_expand">Show %1$s controls</string>
+    <string name="widget_collapse">Collapse %1$s controls</string>
+    <string name="widget_left">Move widget left</string>
+    <string name="widget_right">Move widget right</string>
+    <string name="widget_up">Move widget up</string>
+    <string name="widget_down">Move widget down</string>
+</resources>

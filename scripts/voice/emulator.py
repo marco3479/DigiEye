@@ -89,7 +89,7 @@ class Emulator:
         visible = [key for key in nodes if ":id/" not in key]
         raise AssertionError("Expected Android control: " + title + ". Visible: " + repr(visible)[:600])
 
-    def say(self, phrase, voice="Samantha", rate=163, noise_db=None, sample_rate=SAMPLE_RATE):
+    def say(self, phrase, voice="Samantha", rate=163, noise_db=None, sample_rate=SAMPLE_RATE, level_db=0, ringing=False):
         print("  Caller:", phrase, flush=True)
         with tempfile.TemporaryDirectory() as folder:
             aiff, wav = [str(Path(folder) / name) for name in ("voice.aiff", "voice.wav")]
@@ -111,6 +111,20 @@ class Emulator:
             rng = random.Random(2026)
             pcm = array.array("h", (max(-32768, min(32767, round(v + rng.uniform(-amplitude, amplitude))))
                                     for v in samples)).tobytes()
+        if ringing:
+            # Model ringtone leakage at the mic. Only a real handset exercises acoustic echo cancellation.
+            ringtone = Path(__file__).resolve().parents[2] / "assets/ringtones/DigiEye Gentle.wav"
+            with wave.open(str(ringtone)) as src:
+                ring_rate = src.getframerate()
+                ring = array.array("h", src.readframes(ring_rate))
+            speech = array.array("h", pcm)
+            # Include a ring before the command and keep it audible through the end of the phrase.
+            padded_speech = [0] * sample_rate + list(speech) + [0] * sample_rate
+            pcm = array.array("h", (max(-32768, min(32767, v + ring[(i * ring_rate // sample_rate) % len(ring)]))
+                                    for i, v in enumerate(padded_speech))).tobytes()
+        if level_db:
+            gain = 10 ** (level_db / 20)
+            pcm = array.array("h", (round(v * gain) for v in array.array("h", pcm))).tobytes()
         # Feed the other end of the guest's virtual microphone. tinyplay blocks
         # until playback drains and uses the same guest clock as Android capture.
         with tempfile.TemporaryDirectory() as folder:

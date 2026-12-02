@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import test from "node:test";
 import voice from "../server/api/voice.mjs";
+import {voiceRequest} from "../server/voice-request.mjs";
 
 test("cloud voice authenticates a scoped device and preserves its configured name", async t => {
   const token = "a".repeat(64);
@@ -27,7 +28,6 @@ test("cloud voice authenticates a scoped device and preserves its configured nam
 });
 
 test("resumed voice receives the correction, consent boundary, and spoken recovery guidance",async t=>{
-  const {voiceRequest}=await import("../server/voice-request.mjs");
   let request;
   t.mock.method(globalThis,"fetch",async(_url,init)=>{
     request=JSON.parse(init.body).session;
@@ -60,4 +60,37 @@ test("an upstream error correlates both request IDs with redacted provider detai
   assert.ok(!JSON.stringify(logs).includes("private-"));
   assert.ok(!JSON.stringify(logs).includes("private input"));
   assert.equal((await response.json()).code,"provider_error");
+});
+
+test("both voice roles receive the farewell action and the group tool requires a capable handset",async t=>{
+  let session;
+  t.mock.method(globalThis,"fetch",async(_url,init)=>{
+    session=JSON.parse(init.body).session;
+    return Response.json({transport:{sdp:"answer"}});
+  });
+  for (const version of [6,7,8]) {
+    await voiceRequest({path:"/session",phoneTools:version,name:"Moto",headers:{},
+      read:async()=>Buffer.from("v=0\r\nm=audio\r\n")},()=>{});
+    for (const instructions of [session.instructions,session.delegation.responses.instructions]) {
+      assert.match(instructions,/first farewell.*invoke end_voice/);
+      assert.match(instructions,/¿Quieres silenciar/);
+    }
+    assert.equal(session.delegation.responses.tools.some(t=>t.name==="group_ringtone"),version>=7);
+    assert.equal(session.delegation.responses.tools.some(t=>t.name==="message_announcements"),version>=8);
+  }
+});
+
+test("a post-memo session tells both the voice agent and delegated worker what the caller means by it",async t=>{
+  let input;
+  t.mock.method(globalThis,"fetch",async (_url,options)=>{
+    input=JSON.parse(options.body);
+    return Response.json({transport:{sdp:"answer"}});
+  });
+  for (const path of ["/session-after-memo","/session-after-memo-es"]) {
+    await voiceRequest({path,phoneTools:8,name:"Digi",headers:{},read:async()=>Buffer.from("v=0\r\nm=audio")},()=>{});
+    for (const instructions of [input.session.instructions,input.session.delegation.responses.instructions]) {
+      assert.match(instructions,/just saved a memo/);
+      assert.match(instructions,/successful Home change receipt/);
+    }
+  }
 });

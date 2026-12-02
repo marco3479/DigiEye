@@ -41,16 +41,47 @@ class LivePhoneTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
 
-    @Test fun onlyMoveAnAnsweredCallWhenTelecomHasSelectedTheEarpiece() {
+    @Test fun pauseExpiresAndDoesNotEnablePreviouslyDisabledAlerts() {
+        val prefs = context.getSharedPreferences("digieye_config", android.content.Context.MODE_PRIVATE)
+        fun state(action: String) = JSONObject(MessageAnnouncements.control(context, action, 60)).getString("messageAnnouncements")
+        try {
+            assertEquals("off", state("off"))
+            assertEquals("off", state("pause"))
+            assertEquals("on", state("on"))
+            assertEquals("paused", state("pause"))
+            assertTrue(MessageAnnouncements.pausedUntil(context) > System.currentTimeMillis())
+            assertEquals("paused", state("status"))
+            prefs.edit().putLong("message_alerts_pause_until", System.currentTimeMillis()-1).commit()
+            assertEquals("on", state("status"))
+            assertEquals("paused", state("pause"))
+            assertEquals("on", state("resume"))
+            assertEquals(0L, MessageAnnouncements.pausedUntil(context))
+        } finally { MessageAnnouncements.setEnabled(context,false) }
+    }
+
+    @Test fun ringCommandsWaitForStableSpeechAndIgnoreNegations() {
+        val command = RingingCommand()
+        assertNull(command.observe("answer", false, 100))
+        assertNull(command.observe("don't answer", false, 400))
+        assertNull(command.observe("don't answer", true, 1200))
+        assertNull(command.observe("incoming call", true, 2000))
+        assertNull(command.observe("answer", false, 2100))
+        assertNull(command.observe("answer", false, 2500))
+        assertEquals(CallDecision.ANSWER, command.observe("answer", false, 2800))
+        assertNull(command.observe("answer", true, 3000))
+        assertEquals(CallDecision.DECLINE, command.observe("decline", true, 3500))
+    }
+
+    @Test fun answeredCallsDefaultToSpeakerIncludingWithAHeadset() {
         val ear=android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
         val speaker=android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
         val headset=android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-        assertEquals(CallSpeakerStep.WAIT_FOR_CALL_AUDIO,callSpeakerStep(false,ear,false))
-        assertEquals(CallSpeakerStep.WAIT_FOR_CALL_AUDIO,callSpeakerStep(true,null,false))
-        assertEquals(CallSpeakerStep.SELECT_SPEAKER,callSpeakerStep(true,ear,false))
-        assertEquals(CallSpeakerStep.FINISHED,callSpeakerStep(true,speaker,false))
-        assertEquals(CallSpeakerStep.FINISHED,callSpeakerStep(true,ear,true))
-        assertEquals(CallSpeakerStep.FINISHED,callSpeakerStep(true,headset,false))
+        assertEquals(CallSpeakerStep.WAIT_FOR_CALL_AUDIO,callSpeakerStep(false,ear))
+        assertEquals(CallSpeakerStep.WAIT_FOR_CALL_AUDIO,callSpeakerStep(true,null))
+        assertEquals(CallSpeakerStep.SELECT_SPEAKER,callSpeakerStep(true,ear))
+        assertEquals(CallSpeakerStep.FINISHED,callSpeakerStep(true,speaker))
+
+        assertEquals(CallSpeakerStep.SELECT_SPEAKER,callSpeakerStep(true,headset))
     }
 
     @Test fun recognizeSpokenMemoEndingsWithoutMistakingDictationForACommand() {
@@ -277,7 +308,14 @@ class LivePhoneTest {
                     put("data1",name)
                 })
             }
-            val tone = org.json.JSONArray(fixture.list()).getString(0)
+            // Group fixtures only have phone numbers on the throwaway emulator.
+            for (raw in raws) resolver.insert(ContactsContract.Data.CONTENT_URI,ContentValues().apply {
+                put("raw_contact_id",raw.lastPathSegment)
+                put("mimetype",ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                put("data1","202555" + raw.lastPathSegment!!.padStart(4,'0'))
+            })
+            val toneList = org.json.JSONArray(fixture.list())
+            val tone = toneList.getString(0)
             val args = JSONObject().put("tone",tone).put("names",names)
             val plan = fixture.prepare(args)
             val outdated = JSONObject(plan.toString())
@@ -287,6 +325,27 @@ class LivePhoneTest {
             assertTrue(fixture.apply(plan).contains("2 contacts"))
             val members = fixture.prepare(args).getJSONArray("members")
             for (i in 0 until members.length()) assertEquals(plan.getString("uri"),members.getJSONObject(i).getString("previous"))
+            val secondTone = (0 until toneList.length()).map { toneList.getString(it) }.first { it != tone }
+            val groupArgs = JSONObject().put("tone",secondTone).put("preserve_tone",tone)
+            // Limit all writes to the two owned rows, even when this test runs
+            // on an emulator containing other contacts.
+            val all = fixture.prepareGroup(groupArgs)
+            val keys = (0 until members.length()).map { members.getJSONObject(it).getString("key") }.toSet()
+            fun owned(rows: org.json.JSONArray) = org.json.JSONArray((0 until rows.length())
+                .map { rows.getJSONObject(it) }.filter { it.getString("key") in keys })
+            val protected = owned(all.getJSONArray("protected"))
+            assertEquals(2, protected.length())
+            val target = android.content.ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, members.getJSONObject(0).getLong("id"))
+            resolver.update(target,ContentValues().apply { putNull(ContactsContract.Contacts.CUSTOM_RINGTONE) }, null, null)
+            val approved = fixture.prepareGroup(groupArgs)
+            for (field in listOf("members","protected","existing")) approved.put(field,owned(approved.getJSONArray(field)))
+            approved.put("protectedCount",1).put("already",0).put("skipped",0)
+            assertEquals(1, approved.getJSONArray("members").length())
+            assertTrue(fixture.applyGroup(approved).contains("1 changed to $secondTone, 1 kept on the protected tone, 0 already assigned, 0 skipped, 0 uncompleted"))
+            assertTrue(fixture.applyGroup(approved).contains("1 uncompleted or unverified"))
+            val retry = fixture.prepareGroup(groupArgs)
+            assertEquals(0,owned(retry.getJSONArray("members")).length())
+            assertEquals(1,owned(retry.getJSONArray("existing")).length())
         } finally {
             raws.forEach { resolver.delete(it,null,null) }
             automation.dropShellPermissionIdentity()
@@ -313,20 +372,22 @@ class LivePhoneTest {
     @Test fun callsAndWhatsAppUseTheReviewedNumber() {
         var opened: Intent? = null
         val submitted = mutableListOf<Pair<String, String>>()
+        val calls = mutableListOf<Pair<android.net.Uri, Boolean>>()
         val phone = LivePhone(object : ContextWrapper(context) {
             override fun startActivity(intent: Intent) { opened = intent }
+        }, dial = { uri, extras ->
+            assertTrue(extras.containsKey(android.telecom.TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE))
+            calls.add(uri to extras.getBoolean(android.telecom.TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE))
         }) { number, message -> submitted.add(number to message) }
         val args = JSONObject().put("number", "+12025550123").put("channel", "call")
         phone.tool("communicate", args)
-        assertEquals(Intent.ACTION_CALL, opened?.action)
-        assertEquals("tel", opened?.data?.scheme)
-        assertEquals("+12025550123", opened?.data?.schemeSpecificPart)
         args.put("route","speaker")
         phone.tool("communicate",args)
-        assertTrue(opened!!.getBooleanExtra(android.telecom.TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE,false))
         args.put("route","earpiece")
         phone.tool("communicate",args)
-        assertFalse(opened!!.getBooleanExtra(android.telecom.TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE,true))
+        assertNull("Carrier calls must never launch Android's activity chooser", opened)
+        assertEquals(listOf(true, true, false), calls.map { it.second })
+        assertTrue(calls.all { it.first.scheme == "tel" && it.first.schemeSpecificPart == "+12025550123" })
         args.put("channel", "whatsapp").put("message", "Arriving at four & bringing tea.")
         assertTrue(phone.tool("communicate", args).contains("draft"))
         assertEquals("com.whatsapp", opened?.`package`)

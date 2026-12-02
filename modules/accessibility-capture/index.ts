@@ -23,6 +23,8 @@ export default AccessibilityCapture as {
   callerVoiceNames(): boolean;
   setCallerVoiceNames(enabled: boolean): void;
   messageAlerts(): boolean;
+  messageAlertsPausedUntil(): number;
+  messageAnnouncementControl(action: string, minutes: number): string;
   setMessageAlerts(enabled: boolean): void;
   refreshCallControls(): void;
   disableHandsFree(): void;
@@ -30,6 +32,10 @@ export default AccessibilityCapture as {
   waitForHandsFreeEnd(generation: string): Promise<void>;
   screenAction(op: string, args: string): Promise<string>;
   setLivePrimary(enabled: boolean): void;
+  voiceWidgetEnabled(): boolean;
+  setVoiceWidgetEnabled(enabled:boolean): void;
+  quickVoiceState(state: "idle" | "live" | "muted" | "memo"): void;
+  takeQuickStart(): boolean;
   takeLiveShortcut(): boolean;
   speakAndWait(message: string, inConversation: boolean): Promise<void>;
   waitForVoiceTimer(milliseconds: number): Promise<void>;
@@ -37,11 +43,13 @@ export default AccessibilityCapture as {
   stopOutput(): void;
   assistantName():string;
   applyAssistantName(name:string):Promise<string>;
-  voiceCue(kind: "welcome"|"bye"|"thinking"|"working"|"pulse"|"returned"|"error"): Promise<void>;
+  voiceCue(kind: "welcome"|"bye"|"mute"|"unmute"|"thinking"|"working"|"pulse"|"returned"|"error"): Promise<void>;
   handsFreeWanted(): boolean;
   rememberHandsFree(enabled: boolean): void;
   speakStatus(message: string): void;
   isPhoneLocked(): boolean;
+  startVoiceGreeting(id:string, kind:"welcome"|"memo"|"memo-es"):void;
+  stopVoiceGreeting(id:string):void;
   voiceAudioRoute(action: "start"|"status"|"speaker"|"earpiece"|"end"): string;
   isPlayEdition():boolean;
   transferToPlay():Promise<void>;
