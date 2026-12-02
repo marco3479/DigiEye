@@ -1,10 +1,8 @@
 # DigiEye
 
-Local setup, native build commands and credential handling are in [the developer guide](CONTRIBUTING.md). The notes below describe the original app behind the **Original DigiEye controls** button.
+See [Getting started](docs/getting-started.md) to build and pair the current app and [Architecture and data flow](docs/architecture.md) for its code map. The notes below describe the original app behind the **Original DigiEye controls** button.
 
 ## Recovered implementation
-
-## Architecture
 
 - `src/screens/` — React Native UI (SetupScreen, StatusScreen, SettingsScreen)
 - `modules/.../digieye/core/` — Orchestrator, IntentParser, ConversationState, DigiEyeIntent
