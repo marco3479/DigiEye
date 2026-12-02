@@ -24,7 +24,11 @@ flowchart TD
 | [`server/companion/`](../server/companion/) and [`server/conversation-history.mjs`](../server/conversation-history.mjs) | Browser UI, conversation history and recall, pairing, and notification state. |
 | [`scripts/voice/`](../scripts/voice/) | Disposable-emulator voice journeys, synthetic caller input, speaker verification, and latency checks. |
 
-For multi-step tasks, scripts yield named phone actions and resume with observed results. Those actions go through the same Android permission, lock-state, and review paths as direct actions. The local backend can run scripts in QuickJS. Supported Android devices can run them in AndroidX JavaScriptSandbox.
+## Multi-step phone tasks and hosted coding
+
+For multi-step phone tasks, scripts yield named actions and resume with the result each action reports. These actions go through the same Android permission, lock-state, and review paths as direct actions. The local backend can run scripts in QuickJS. Supported Android devices can run them in AndroidX JavaScriptSandbox.
+
+For [hosted coding](using-digieye.md#hosted-coding), the [backend sends the requested programming task](../server/work.mjs) to a coding agent in an isolated sample workspace. The backend tracks the session for status requests, follow-ups, and cancellation. The phone can read back the reported file changes and test results. The workspace has access to its own project files.
 
 ## Data and sharing
 

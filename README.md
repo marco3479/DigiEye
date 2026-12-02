@@ -2,23 +2,25 @@
 
 # DigiEye
 
-**Use your Android phone by voice.**
+**A hands-free AI agent for Android.**
 
-DigiEye is an open-source assistant for hands-free phone use. Tell it what you want to get done. It can open apps, read accessible screen content, work through several steps in a supported task, and tell you what it found or did.
+DigiEye is open source. Use your voice to navigate your phone, organize files, or start a small coding project. Describe what you want to accomplish, and DigiEye can work through supported steps, check the results, and tell you what happened.
 
 [Build from source](docs/getting-started.md) · [Use DigiEye](docs/using-digieye.md) · [Contribute](CONTRIBUTING.md)
 
 ## What you can try
 
-- **Find a setting.** Say “Find out how long my screen stays on before it times out.” DigiEye can open Settings, find the relevant control, and read the current value aloud.
-- **Capture an idea.** Say “Add garlic to my shopping note” while you cook, or record a voice memo to replay later.
+- **Navigate your phone.** Say “Find out how long my screen stays on before it times out.” DigiEye can open Settings, find the relevant control, and read the current value aloud.
+- **Organize files.** Say “Create a Trips folder in DigiEye Home and move Packing into it.” DigiEye can manage folders and text files in its private on-phone workspace.
+- **Combine steps.** Say “Check which audio output you’re using and save the result in a note called Audio check.” DigiEye can check the phone’s audio route and use the result in a note.
+- **Build with code.** Ask for a Python script that summarizes a sample CSV and tests with example data. With [hosted coding](docs/using-digieye.md#hosted-coding) available, DigiEye can submit the task, read back the result, and send follow-up instructions.
 - **Send a text.** Say “Text Alex that I’ll be ten minutes late.” DigiEye reads back the recipient and message so you can approve or cancel.
 
 ## Designed for accessible phone use
 
 Spoken screen summaries and confirmations make DigiEye useful for blind and low-vision users. If limited hand mobility or dexterity makes tapping, swiping, or typing difficult, a single spoken request can take several gestures out of a task. The same controls are useful whenever your hands are occupied.
 
-DigiEye can handle supported tasks you might otherwise do one step at a time. Keep the Android accessibility tools that suit you, including [TalkBack, Voice Access, and Switch Access](docs/using-digieye.md#using-digieye-with-android-accessibility-tools). Available actions depend on Android permissions and the controls each app exposes.
+Use DigiEye alongside the Android accessibility tools that suit you, including [TalkBack, Voice Access, and Switch Access](docs/using-digieye.md#using-digieye-with-android-accessibility-tools). Available actions depend on Android permissions and the controls each app exposes.
 
 ## Get started
 

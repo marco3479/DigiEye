@@ -1,6 +1,6 @@
 # Using DigiEye
 
-Ask for the result you want and listen to what DigiEye finds, does, or needs you to confirm. After pairing a phone, start with a familiar task such as reading the current screen or adding to a note.
+Ask for the result you want and listen to what DigiEye finds, does, or needs you to confirm. After pairing a phone, try a familiar task such as reading the screen, then ask for work that combines steps, such as checking a phone setting and saving what you learn.
 
 ## Start and end a conversation
 
@@ -28,8 +28,16 @@ The **Floating voice controls** and **Accessibility shortcut** settings offer an
 | Send a text | “Text Alex that I’ll be ten minutes late.” Confirm the recipient and message after the readback. |
 | Change the conversation’s audio route | “Use the earpiece” or “Use speakerphone.” |
 | Save a detail for later | “Remember that my writing project is called Silver Orchard.” In another session, ask what the project is called. |
+| Organize files in DigiEye Home | “Create a Trips folder in DigiEye Home and move Packing into it.” Review the proposed move when prompted. |
+| Use the result of one task in another | “Check which audio output you’re using and save the result in a note called Audio check.” |
 
 Saved memos can be played from the phone’s library. While recording, you can also use **Save recording** in the hands-free notification or press Volume Down three times with DigiEye accessibility enabled. A secured lock screen permits tasks such as public lookup and starting a new memo. Reading older private data may require unlocking. Android and the app being used determine which screen controls and notification actions are available.
+
+## Hosted coding
+
+Ask DigiEye to start a small programming task, such as “Write a Python script that summarizes a sample CSV, then test it with example data.” When the paired backend has access to hosted coding, it hands the task to a coding agent in an isolated sample workspace. The agent can write or edit files there and run tests. Ask “How did the coding task go?” to hear its current status and result, or give a follow-up instruction for the same workspace.
+
+Hosted jobs use the sample workspace. Phone files are handled separately in DigiEye Home, and personal repositories are outside the hosted coding workspace. [Architecture and data flow](architecture.md#multi-step-phone-tasks-and-hosted-coding)
 
 ## Using DigiEye with Android accessibility tools
 
