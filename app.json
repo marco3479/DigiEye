@@ -2,7 +2,7 @@
   "expo": {
     "name": "DigiEye",
     "slug": "digieye",
-    "version": "1.0.6",
+    "version": "1.0.21",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",

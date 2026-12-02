@@ -76,7 +76,7 @@ internal class PhoneBackend(context: Context) {
         val cloud = cloudOrigin
         val useCloud = cloud != null && (path in cloudActions || path in serviceActions ||
             (path == "transcribe" && body.contentLength() in 1..4_000_000L))
-        val builder = Request.Builder().post(body).header("X-DigiEye-Phone-Tools","5")
+        val builder = Request.Builder().post(body).header("X-DigiEye-Phone-Tools","8")
         val client = if (useCloud) {
             val route = when (path) {
                 "history" -> "/api/archive"

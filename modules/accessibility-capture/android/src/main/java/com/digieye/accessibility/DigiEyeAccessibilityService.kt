@@ -1,5 +1,6 @@
 package com.digieye.accessibility
 
+import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
 import android.provider.Settings
@@ -37,9 +38,56 @@ class DigiEyeAccessibilityService : AccessibilityService() {
     private var floatingButton: FloatingTriggerButton? = null
     private var wakeWordDetector: WakeWordDetector? = null
 
+    private var voiceWidget: VoiceWidget? = null
+    private val shortcutButton by lazy {
+        object : AccessibilityButtonController.AccessibilityButtonCallback() {
+            override fun onClicked(controller: AccessibilityButtonController) {
+                val prefs = getSharedPreferences("live_workspace", MODE_PRIVATE)
+                if (!prefs.getBoolean("primary", true)) { triggerCapture(); return }
+                if (voiceWidget != null) {
+                    voiceWidget?.toggleExpanded()
+                } else {
+                    prefs.edit().putBoolean("voiceWidget", true).putBoolean("widgetExpanded", true).apply()
+                    syncVoiceWidget()
+                }
+            }
+        }
+    }
+
+    fun syncVoiceWidget() {
+        val prefs = getSharedPreferences("live_workspace", MODE_PRIVATE)
+        if (!prefs.getBoolean("primary", true) || !prefs.getBoolean("voiceWidget", true)) {
+            voiceWidget?.hide()
+            voiceWidget = null
+            return
+        }
+        if (voiceWidget == null) voiceWidget = VoiceWidget(this, ::performVoiceAction)
+        voiceWidget?.show()
+    }
+
+    fun refreshVoiceWidget() { voiceWidget?.refresh() }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        voiceWidget?.refresh()
+    }
+
+    private fun performVoiceAction(action: String) {
+        val receiver = HandsFreeService.event
+        if (HandsFreeService.instance?.mode == "call") return
+        if (action == "start" && (HandsFreeService.instance?.mode != "wake" || receiver == null)) {
+            val launch = packageManager.getLaunchIntentForPackage(packageName) ?: return
+            QuickVoiceControls.requestStart()
+            launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            startActivity(launch)
+            onTriggerCapture?.invoke()
+        } else receiver?.invoke(if (action == "saveMemo") action else "quickAction", action)
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        if (android.os.Build.VERSION.SDK_INT >= 26) accessibilityButtonController.registerAccessibilityButtonCallback(shortcutButton)
         orchestrator = DigiEyeOrchestrator(applicationContext).also { orchestratorInstance ->
             orchestratorInstance.nodeTreeProvider = { getNodeTree() }
             orchestratorInstance.xAdapter.accessibilityService = this
@@ -74,20 +122,13 @@ class DigiEyeAccessibilityService : AccessibilityService() {
             startWakeWordDetector()
         }
 
-        // Show floating trigger button if overlay permission is granted
-        if (Settings.canDrawOverlays(this)) {
-            floatingButton = FloatingTriggerButton(this) {
-                stopWakeWordDetector()
-                triggerCapture()
-            }
-            floatingButton?.show()
-            Log.i(TAG, "Floating trigger button shown")
-        } else {
-            Log.i(TAG, "Overlay permission not granted, skipping floating button")
-        }
+        primaryChanged(getSharedPreferences("live_workspace", MODE_PRIVATE).getBoolean("primary", true))
     }
 
     override fun onDestroy() {
+        if (android.os.Build.VERSION.SDK_INT >= 26) accessibilityButtonController.unregisterAccessibilityButtonCallback(shortcutButton)
+        voiceWidget?.hide()
+        voiceWidget = null
         super.onDestroy()
         stopWakeWordDetector()
         floatingButton?.hide()
@@ -98,6 +139,13 @@ class DigiEyeAccessibilityService : AccessibilityService() {
     }
 
     fun primaryChanged(live: Boolean) {
+        syncVoiceWidget()
+        if (live) {
+            floatingButton?.hide()
+            floatingButton = null
+        } else if (floatingButton == null && Settings.canDrawOverlays(this)) {
+            floatingButton = FloatingTriggerButton(this, ::triggerCapture).also { it.show() }
+        }
         if (live) stopWakeWordDetector()
         else if (getSharedPreferences("digieye_config", MODE_PRIVATE).getBoolean("wake_word_enabled", false)) startWakeWordDetector()
     }

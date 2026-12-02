@@ -1,5 +1,6 @@
 import {observed,recordError} from "../diagnostics.mjs";
 import {cloudOrigin,json,readBody,pairedDevice} from "../cloud-http.mjs";
+import {BlobError} from "@vercel/blob";
 import {services} from "../cloud-state.mjs";
 import {createProviders} from "../providers.mjs";
 import {codingJob} from "../work.mjs";
@@ -35,6 +36,10 @@ export default {fetch:observed("services",async request => {
     return json(404,{});
   } catch(error) {
     recordError("service.action",error);
+    if (error instanceof BlobError) {
+      console.error("service.storage", {kind:error.constructor.name,op});
+      return json(503,{code:"storage_unavailable",error:"DigiEye’s cloud storage is temporarily unavailable for this action. You can continue with another phone task."});
+    }
     if(error instanceof RangeError) return json(413,{error:"Request is too large."});
     // Only return controlled, user-actionable receipts. Storage and upstream
     // exceptions can contain request URLs and internal details.

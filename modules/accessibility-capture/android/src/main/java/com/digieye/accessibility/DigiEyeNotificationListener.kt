@@ -54,6 +54,31 @@ class DigiEyeNotificationListener : NotificationListenerService() {
             }.getOrDefault(false)
         }
 
+        private fun currentWhatsAppCalls(): List<StatusBarNotification> = try {
+            listenerInstance?.activeNotifications.orEmpty().filter { WhatsAppCallActions.incoming(it.packageName, it.notification) }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Incoming notification lookup failed", e)
+            emptyList()
+        }
+
+        internal fun incomingWhatsAppKey() = currentWhatsAppCalls().singleOrNull()?.key
+
+        internal fun actOnWhatsAppCall(key: String, decision: CallDecision, openScreen: Boolean = false): Boolean {
+            val listener = listenerInstance ?: return false
+            val record = currentWhatsAppCalls().singleOrNull { it.key == key } ?: return false
+            val notification = record.notification
+            val action = if (openScreen) notification.fullScreenIntent?.takeIf { it.creatorPackage == record.packageName && (android.os.Build.VERSION.SDK_INT < 31 || it.isActivity) }
+                else WhatsAppCallActions.find(record.packageName, notification, decision)
+            if (action == null) return false
+            return try {
+                WhatsAppCallActions.send(listener, action)
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "WhatsApp call control dispatch failed", e)
+                false
+            }
+        }
+
         fun whatsAppPreviews() = previews("whatsapp")
 
         fun previews(app: String): String {
@@ -113,7 +138,10 @@ class DigiEyeNotificationListener : NotificationListenerService() {
         val actions: List<String>
     )
 
-    private val liveOutput = VoiceOutput()
+    private val liveOutput by lazy { VoiceOutput(applicationContext, android.media.AudioAttributes.USAGE_NOTIFICATION) }
+
+    private val lastMessage = mutableMapOf<String, Long>()
+    private val lastCue = android.util.LruCache<String, Long>(64)
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -137,6 +165,7 @@ class DigiEyeNotificationListener : NotificationListenerService() {
             val active = activeNotifications ?: return
             for (sbn in active) {
                 addToCache(sbn)
+                lastMessage[sbn.key] = MessageAnnouncements.messageTime(sbn.notification)
             }
             Log.i(TAG, "Cached ${cachedNotifications.size} existing notifications")
         } catch (e: Exception) {
@@ -146,6 +175,7 @@ class DigiEyeNotificationListener : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        HandsFreeService.instance?.whatsAppListenerLost()
         listenerInstance = null
         liveOutput.stop()
         tts?.shutdown()
@@ -159,8 +189,16 @@ class DigiEyeNotificationListener : NotificationListenerService() {
         // Remove old entry with same key, then add updated one
         cachedNotifications.removeAll { it.key == sbn.key }
         addToCache(sbn)
-        Log.d(TAG, "Notification posted: ${sbn.packageName} - key=${sbn.key}")
+        Log.d(TAG, "Notification posted: ${sbn.packageName}")
 
+        if (sbn.packageName in apps.getValue("whatsapp")) {
+            val incoming = WhatsAppCallActions.incoming(sbn.packageName, sbn.notification)
+            val rank = Ranking()
+            val audible = currentRanking.getRanking(sbn.key, rank) && rank.matchesInterruptionFilter()
+            HandsFreeService.instance?.whatsAppNotification(sbn.key, incoming,
+                WhatsAppCallActions.ongoing(sbn.packageName,sbn.notification), audible,
+                if (incoming) WhatsAppCallActions.callerName(sbn.packageName, sbn.notification) else null)
+        }
         // Proactive announcement
         maybeAnnounce(sbn)
     }
@@ -168,7 +206,9 @@ class DigiEyeNotificationListener : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         sbn ?: return
         cachedNotifications.removeAll { it.key == sbn.key }
-        Log.d(TAG, "Notification removed: ${sbn.packageName} - key=${sbn.key}")
+        if (sbn.packageName in apps.getValue("whatsapp")) HandsFreeService.instance?.whatsAppNotification(sbn.key, false, false)
+        lastMessage.remove(sbn.key)
+        Log.d(TAG, "Notification removed: ${sbn.packageName}")
     }
 
     // --- Proactive announcement logic ---
@@ -176,7 +216,8 @@ class DigiEyeNotificationListener : NotificationListenerService() {
     private fun maybeAnnounce(sbn: StatusBarNotification) {
         val pkg = sbn.packageName ?: return
         val isCall = CALL_PACKAGES.contains(pkg)
-        val isMessage = MESSAGE_PACKAGES.contains(pkg)
+        val whatsapp = pkg in apps.getValue("whatsapp")
+        val isMessage = whatsapp || MESSAGE_PACKAGES.contains(pkg) || pkg == android.provider.Telephony.Sms.getDefaultSmsPackage(this)
 
         // Only announce calls and messages
         if (!isCall && !isMessage) return
@@ -184,9 +225,34 @@ class DigiEyeNotificationListener : NotificationListenerService() {
         val live = getSharedPreferences("live_workspace", MODE_PRIVATE).getBoolean("primary", true)
         // The hands-free call listener owns cellular caller announcements in Live.
         if (live && isCall) return
-        if (live && (HandsFreeService.instance?.waitingForWake != true ||
-                sbn.notification.category != Notification.CATEGORY_MESSAGE ||
-                sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0)) return
+        if (live) {
+            if (!MessageAnnouncements.isMessage(sbn.notification, whatsapp)) return
+            val stamp = MessageAnnouncements.messageTime(sbn.notification).takeIf { it > 0 } ?: sbn.postTime
+            if (lastMessage.put(sbn.key, stamp) == stamp) return
+            val rank = Ranking()
+            val ranked = currentRanking.getRanking(sbn.key, rank)
+            val reason = quietReason() ?: when {
+                ranked && !rank.matchesInterruptionFilter() -> "system_filter"
+                ranked && rank.importance in 0 until NotificationManager.IMPORTANCE_DEFAULT -> "quiet_channel"
+                else -> null
+            }
+            if (reason != null) {
+                Log.d(TAG, "Message cue skipped: $reason")
+                return
+            }
+            val group = if (sbn.isGroup) sbn.groupKey else sbn.key
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastCue.get(group)?.let { now - it < 1800 } == true) return
+            lastCue.put(group, now)
+            mainHandler.post {
+                val blocked = quietReason()
+                if (blocked == null && listenerInstance === this) {
+                    Log.d(TAG, "Playing message cue: " + if (whatsapp) "WhatsApp" else "SMS")
+                    liveOutput.clip(this, if (whatsapp) R.raw.new_whatsapp else R.raw.new_sms)
+                } else Log.d(TAG, "Queued message cue skipped: ${blocked ?: "disconnected"}")
+            }
+            return
+        }
 
         // Incoming calls are always announced (highest priority)
         // Messages are only announced if proactive setting is enabled
@@ -211,13 +277,6 @@ class DigiEyeNotificationListener : NotificationListenerService() {
 
         if (title.isEmpty() && text.isEmpty()) return
 
-        if (live) {
-            mainHandler.post {
-                if (HandsFreeService.instance?.waitingForWake == true)
-                    liveOutput.clip(this, if (pkg == "com.whatsapp") R.raw.new_whatsapp else R.raw.new_sms)
-            }
-            return
-        }
         val announcement = if (isCall) {
             val caller = title.ifEmpty { text }
             "Incoming call from $caller"
@@ -237,24 +296,33 @@ class DigiEyeNotificationListener : NotificationListenerService() {
             try {
                 audioCues.playListeningTone()
                 Thread.sleep(100)
-                mainHandler.post { speakAnnouncement(announcement) }
+                mainHandler.post { speakAnnouncement(announcement, isCall) }
             } catch (e: Exception) {
                 Log.e(TAG, "Error playing announcement cue", e)
             }
         }.start()
     }
 
-    private fun speakAnnouncement(text: String) {
+    private fun speakAnnouncement(text: String, isCall: Boolean) {
         if (!ttsReady || tts == null) {
-            Log.w(TAG, "TTS not ready, cannot announce: $text")
+            Log.w(TAG, "TTS not ready for an announcement")
             return
         }
+        tts?.setAudioAttributes(android.media.AudioAttributes.Builder().setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+            .setUsage(if (isCall) android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE else android.media.AudioAttributes.USAGE_NOTIFICATION).build())
         tts?.speak(text, TextToSpeech.QUEUE_ADD, null, "digieye_proactive_${System.currentTimeMillis()}")
     }
 
+    private fun quietReason(): String? = when {
+        !MessageAnnouncements.enabled(this) -> "disabled"
+        MessageAnnouncements.pausedUntil(this) > 0 -> "paused"
+        MessageAnnouncements.quietMode(this) -> "do_not_disturb"
+        HandsFreeService.instance?.waitingForWake != true || !isOrchestratorIdle() -> "hands_free_not_idle"
+        else -> null
+    }
+
     private fun isProactiveEnabled(): Boolean {
-        val prefs = applicationContext.getSharedPreferences("digieye_config", Context.MODE_PRIVATE)
-        return prefs.getBoolean("proactive_notifications_enabled", false)
+        return MessageAnnouncements.enabled(this) && MessageAnnouncements.pausedUntil(this) == 0L
     }
 
     private fun isDndActive(): Boolean {

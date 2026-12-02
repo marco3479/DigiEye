@@ -9,9 +9,12 @@ import {ConversationHistory} from "./conversation-history.mjs";
 export function openHistory(phoneRequest) {
   const directory = fileURLToPath(new URL("./.env-companion/",import.meta.url));
   const configPath = join(directory,"network.json");
-  const enabled = process.env.DIGIEYE_COMPANION === "1" && existsSync(configPath);
+  const loopback = process.env.DIGIEYE_COMPANION === "loopback";
+  const enabled = (loopback || process.env.DIGIEYE_COMPANION === "1") && existsSync(configPath);
   const config = enabled ? JSON.parse(readFileSync(configPath)) : {};
-  const history = new ConversationHistory(directory,config.origin, sub => {
+  const macOrigin = enabled ? "http://127.0.0.1:"+(config.port+1) : "";
+  const cookieName = loopback ? "digieye_dev_"+(config.port+1) : "digieye";
+  const history = new ConversationHistory(directory,loopback ? macOrigin : config.origin, sub => {
     if (!enabled || !sub) return;
     void webpush.sendNotification(sub,JSON.stringify({title:"DigiEye",body:"A shared conversation is ready to review."}),{
       TTL:3600, timeout:6000, vapidDetails:{subject:"mailto:admin@digieye.local",...config.vapid}
@@ -37,7 +40,6 @@ export function openHistory(phoneRequest) {
     "/icon-512.png": ["../assets/icon-512.png", "image/png"],
     "/icon-maskable.png": ["../assets/icon-maskable.png", "image/png"],
   }).map(([path, [file, type]]) => [path, {type, data: readFileSync(new URL(file, import.meta.url))}]));
-  const macOrigin = "http://127.0.0.1:"+(config.port+1);
   const handle = (origin) => async(req,res) => {
     res.setHeader("Cache-Control","no-store"); res.setHeader("X-Content-Type-Options","nosniff");
     res.setHeader("Referrer-Policy","no-referrer");
@@ -50,7 +52,7 @@ export function openHistory(phoneRequest) {
     }
     const asset = assets.get(req.url);
     if (asset && req.method === "GET") {res.writeHead(200,{"Content-Type":asset.type}); return res.end(asset.data);}
-    const cookie = /(?:^|; *)digieye=([0-9a-f]{64})(?:;|$)/.exec(req.headers.cookie ?? "")?.[1];
+    const cookie = (req.headers.cookie ?? "").split(";").map(part=>part.trim()).find(part=>part.startsWith(cookieName+"="))?.slice(cookieName.length+1);
     const paired = history.authorized(cookie) || (origin===macOrigin && history.authorizedMac(cookie));
     if (req.method === "GET" && req.url === "/history" && paired) {
       return json(200,{sessions:history.sessions(true),assistant:history.assistantName(),calibration:history.calibrationStatus(),key:config.vapid.publicKey,macOrigin:origin===config.origin && req.socket.remoteAddress===config.host ? macOrigin : null});
@@ -62,8 +64,8 @@ export function openHistory(phoneRequest) {
       const input = JSON.parse(raw);
       if (req.url === "/pair") {
         const secret = (origin===macOrigin && history.redeemMac(String(input.code))) || history.redeem(String(input.code));
-        if (!secret) return json(403,{error:"Invalid or expired code. Request another on the Motorola."});
-        res.setHeader("Set-Cookie","digieye="+secret+"; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000");
+        if (!secret) return json(403,{error:"Invalid or expired code. Request another on the phone running DigiEye."});
+        res.setHeader("Set-Cookie",cookieName+"="+secret+"; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000");
         return json(200,{ok:true});
       }
       if (req.url === "/calibration-status" && paired) return json(200,history.calibrationStatus());
@@ -80,6 +82,7 @@ export function openHistory(phoneRequest) {
   const local=http.createServer(handle(macOrigin));
   local.on("error",error=>console.error("Mac companion unavailable:",error.code));
   local.listen(config.port+1,"127.0.0.1");
+  if (loopback) return history;
   const server=https.createServer({key:readFileSync(join(directory,"host.key")),
     cert:Buffer.concat([readFileSync(join(directory,"host.crt")),existsSync(join(directory,"ca.crt")) ? readFileSync(join(directory,"ca.crt")) : Buffer.alloc(0)])},handle(config.origin));
   server.on("error", error => { history.origin = ""; console.error("Companion listener unavailable:",error.code); });

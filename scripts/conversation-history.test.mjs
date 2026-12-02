@@ -156,3 +156,18 @@ test("recall retains a correction and verified receipt across a long diagnostic 
   assert.deepEqual(latest.verifiedReceipts,latest.recent.slice(-1));
   assert.equal(history.sessions()[0].lines.length,93);
 });
+
+test("latest surfaces the earlier target and exclusions when the last caller only said continue",()=>{
+  const entry=(id,started,lines)=>({id,started,ended:true,lines});
+  const state={sessions:[entry("current",4,[{role:"You",text:"excluded"}]),
+    entry("latest",3,[{role:"You",text:"Continue what we were doing."}]),
+    entry("targets",2,[{role:"You",text:"Check Robin. Skip the ambiguous contact."},
+      {role:"DigiEye",text:"I will set it."},{role:"Phone",text:"History lookup · admin only"}]),
+    entry("done",1,[{role:"You",text:"Use this tone."},{role:"Phone",text:"Verified tone for two contacts."}])]};
+  const out=new HistoryState(state,"").recall({mode:"latest",before:4,exclude:"current"});
+  assert.deepEqual(out.preceding.map(s=>s.id),["targets","done"]);
+  assert.match(out.preceding[0].lastRequests[0].text,/Skip the ambiguous/);
+  assert.deepEqual(out.preceding[0].verifiedReceipts,[]);
+  assert.equal(out.preceding[1].verifiedReceipts.length,1);
+  assert.doesNotMatch(JSON.stringify(out),/admin only|I will set it|excluded/);
+});

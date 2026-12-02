@@ -14,11 +14,10 @@ import com.digieye.accessibility.DigiEyeNotificationListener
 
 internal enum class CallSpeakerStep { WAIT_FOR_CALL_AUDIO, SELECT_SPEAKER, FINISHED }
 
-internal fun callSpeakerStep(inCallAudio: Boolean, currentDevice: Int?, privateOutput: Boolean): CallSpeakerStep = when {
-    privateOutput -> CallSpeakerStep.FINISHED
+internal fun callSpeakerStep(inCallAudio: Boolean, currentDevice: Int?): CallSpeakerStep = when {
     !inCallAudio || currentDevice == null || currentDevice == AudioDeviceInfo.TYPE_UNKNOWN -> CallSpeakerStep.WAIT_FOR_CALL_AUDIO
-    currentDevice == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> CallSpeakerStep.SELECT_SPEAKER
-    else -> CallSpeakerStep.FINISHED
+    currentDevice == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || currentDevice == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> CallSpeakerStep.FINISHED
+    else -> CallSpeakerStep.SELECT_SPEAKER
 }
 
 /** Telecom owns cellular audio. Use the active dialer's call control once it has the call. */
@@ -32,7 +31,6 @@ internal class IncomingCallSpeaker(private val context: Context, private val han
 
     fun start() {
         cancel()
-        if (hasPrivateCallOutput(context)) return
         started = SystemClock.elapsedRealtime()
         openedControls = false
         requested = false
@@ -52,7 +50,7 @@ internal class IncomingCallSpeaker(private val context: Context, private val han
         if (!telecom.isInCall) return
         val current = if (Build.VERSION.SDK_INT >= 31) audio.communicationDevice?.type
             else if (audio.isSpeakerphoneOn) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-        val step = callSpeakerStep(audio.mode == AudioManager.MODE_IN_CALL, current, hasPrivateCallOutput(context))
+        val step = callSpeakerStep(audio.mode == AudioManager.MODE_IN_CALL, current)
         if (step == CallSpeakerStep.FINISHED) return
         if (step == CallSpeakerStep.SELECT_SPEAKER) {
             val dialer = telecom.defaultDialerPackage ?: return

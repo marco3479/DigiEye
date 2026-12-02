@@ -16,7 +16,7 @@ import wave
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from emulator import Emulator, keep_audio, proto
+from emulator import SDK, Emulator, keep_audio, proto
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND_PORT = int(os.environ.get("DIGIEYE_BACKEND_PORT", 8787))
@@ -187,12 +187,28 @@ class VoiceJourneys(unittest.TestCase):
         fixture_server = Path(os.environ["DIGIEYE_TEST_TOKEN_FILE"]).parent
         subprocess.run(["node", str(fixture_server / "device.mjs"), "pair", self.phone.serial],
                        check=True, stdout=subprocess.DEVNULL, timeout=15)
+        # Seed the opt-in before Android starts the app. These journeys exercise delivery
+        # and speaker output with the screen locked, independently of the admin form.
+        alert_preferences = {
+            "test_whatsapp_message_announcements": ("digieye_config","proactive_notifications_enabled"),
+            "test_message_alert_uses_notification_volume": ("digieye_config","proactive_notifications_enabled"),
+            "test_whatsapp_call_notification": ("live_workspace","callerVoiceNames"),
+            "test_announce_known_caller": ("live_workspace","callerVoiceNames"),
+        }
+        if self._testMethodName in alert_preferences:
+            store, preference = alert_preferences[self._testMethodName]
+            document = ET.Element("map")
+            ET.SubElement(document,"boolean",name=preference,value="true")
+            self.phone.adb("shell","run-as","com.digieye","mkdir","-p","shared_prefs")
+            subprocess.run([str(SDK/"platform-tools/adb"),"-s",self.phone.serial,"shell","run-as","com.digieye",
+                            "sh","-c",f"'cat > shared_prefs/{store}.xml'"],
+                           input=ET.tostring(document,encoding="utf-8"),check=True,timeout=10)
         self.phone.adb("shell", "am", "start", "-n", "com.digieye/.MainActivity")
         self.phone.control("Phone setup")
         if self._testMethodName in ("test_record_cancel_then_transcribe","test_transcribe_previous_recording_by_voice","test_silent_recording_does_not_invent_a_note"):
             # These three cases exercise the explicit per-recording opt-in.
             self.phone.control("Bilingual memo transcription", True)
-        if self._testMethodName not in ("test_lost_voice_recovers_and_rearms","test_moto_wake_farewell_and_rearm","test_wake_preference_survives_relaunch","test_hey_digi_from_home_and_across_settings","test_locked_wake_lookup_and_rearm","test_locked_open_ended_memo","test_finish_and_file_memo","test_answer_incoming_call","test_announce_known_caller","test_read_home_behind_swipe"):
+        if self._testMethodName not in ("test_lost_voice_recovers_and_rearms","test_moto_wake_farewell_and_rearm","test_wake_preference_survives_relaunch","test_hey_digi_from_home_and_across_settings","test_locked_wake_lookup_and_rearm","test_locked_open_ended_memo","test_finish_and_file_memo","test_answer_incoming_call","test_announce_known_caller","test_whatsapp_call_notification","test_message_alert_uses_notification_volume","test_whatsapp_message_announcements","test_hands_free_outgoing_audio","test_read_home_behind_swipe"):
             self.phone.control("Conversation", True)
             self.phone.control("Talk to DigiEye")
         self.say = self.phone.say
@@ -236,6 +252,25 @@ class VoiceJourneys(unittest.TestCase):
         self.assertEqual(contents(), [], "Teaching an example changed Home")
         self.follow_up("Create a folder called Trips in DigiEye Home.")
         eventually(lambda: "trips" in contents(), "The requested folder was never created")
+
+    def test_pause_question_in_spanish(self):
+        self.start_voice()
+        trace = Path(os.environ["DIGIEYE_TEST_EVENT_LOG"])
+        def reply_since(offset):
+            events = [json.loads(line) for line in trace.read_text().splitlines()[offset:]]
+            return "".join(e["data"] for e in events if e["type"] == "session.output_transcript.delta").lower()
+        start = len(trace.read_text().splitlines())
+        self.say("¿Cómo se pone en pausa aquí?", voice="Paulina")
+        eventually(lambda: re.search(r"\b(quieres|refieres|qué|cuál|estás|deseas)\b", reply_since(start)) and
+                   re.search(r"grabación|micrófono|video|vídeo|audio|reproduc|conversación|música|pausar", reply_since(start)),
+                   "No spoken Spanish clarification about what to pause", timeout=25)
+        wait_for_speaker_pause(self.phone)
+        start = len(trace.read_text().splitlines())
+        self.say("Tu micrófono. Solo dime qué botón usar para silenciarlo.", voice="Paulina")
+        eventually(lambda: re.search(r"silenciar|mute|micrófono", reply_since(start)) and
+                   re.search(r"digieye|digi|widget|flotante|conversación|mute microphone|silenciar micrófono", reply_since(start)),
+                   "Spanish guidance did not identify DigiEye's own microphone control", timeout=25)
+        self.phone.control("End voice session")
 
     def test_read_x_mentions_aloud(self):
         self.start_voice()
@@ -485,18 +520,141 @@ class VoiceJourneys(unittest.TestCase):
                 eventually(saved, "Clarifying the interrupted request did not save the correct note")
                 self.assertEqual(len(self.book()["notes"]), 1)
 
+    def test_accessibility_shortcut_over_another_app(self):
+        phone = self.phone
+        service = "com.digieye/com.digieye.accessibility.DigiEyeAccessibilityService"
+        phone.adb("shell", "pm", "grant", "com.digieye", "android.permission.POST_NOTIFICATIONS")
+        phone.control("Enable Hey Digi across apps", True)
+        phone.control("Turn off hands-free", timeout=45)
+        phone.adb("shell", "am", "start", "-a", "android.settings.SETTINGS")
+        # Read the non-focusable widget without suspending the service that owns it.
+        phone.adb("shell", "settings", "put", "secure", "enabled_accessibility_services", service)
+        def choose(action, inspect=False):
+            output = phone.adb("shell", "am", "instrument", "-w", "-e", "class",
+                               "com.digieye.accessibility.ShortcutMenuTest", "-e", "shortcutAction", "'"+action+"'",
+                               "-e", "inspectOnly", str(inspect).lower(),
+                               "com.digieye.accessibility.test/androidx.test.runner.AndroidJUnitRunner")
+            self.assertIn("OK (1 test)", output)
+            self.assertTrue(any("mCurrentFocus=" in line and "com.android.settings" in line
+                                for line in phone.adb("shell", "dumpsys", "window").splitlines()),
+                            "The voice widget took focus from Android Settings")
+            return list(map(int, re.search(r"widgetBounds=([0-9 ]+)",output)[1].split()))
+        left, top, right, bottom = choose("Collapse Digi controls", inspect=True)
+        cx, cy = (left+right)//2, (top+bottom)//2
+        phone.adb("shell","input","swipe",str(cx),str(cy),str(cx//2),str(cy//2),"500")
+        moved = choose("Collapse Digi controls", inspect=True)
+        self.assertLess(moved[1],top-40,"Dragging the handle did not reposition the widget")
+        choose("Collapse Digi controls")
+        choose("Show Digi controls")
+        choose("Start conversation")
+        history = Path(os.environ["DIGIEYE_TEST_TOKEN_FILE"]).parent / ".env-companion/history.json"
+        def recorded(text):
+            if not history.exists(): return False
+            return any(text in line["text"] for line in json.loads(history.read_text())["sessions"][0]["lines"])
+        eventually(lambda: recorded("Started from accessibility shortcut"), "Shortcut never started a voice session")
+        choose("Mute microphone")
+        eventually(lambda: recorded("Conversation microphone muted."), "Mute did not reach the voice session")
+        choose("End conversation", inspect=True)
+        image = Path(os.environ["DIGIEYE_TEST_EVENT_LOG"]).with_suffix(".widget.png")
+        image.write_bytes(phone.adb_bytes("exec-out", "screencap", "-p"))
+        choose("Unmute microphone")
+        eventually(lambda: recorded("Conversation microphone unmuted."), "Unmute did not reach the voice session")
+        choose("End conversation")
+        eventually(lambda: json.loads(history.read_text())["sessions"][0].get("ended"), "End did not close the conversation")
+        choose("Start conversation")
+        choose("End conversation")
+
+    def test_hands_free_outgoing_audio(self):
+        phone = self.phone
+        for permission in ("CALL_PHONE","READ_PHONE_STATE","ANSWER_PHONE_CALLS","POST_NOTIFICATIONS"):
+            phone.adb("shell","pm","grant","com.digieye","android.permission."+permission)
+        self.addCleanup(phone.adb,"shell","input","keyevent","KEYCODE_ENDCALL")
+        phone.control("Enable Hey Digi across apps",True,timeout=45)
+        phone.control("Turn off hands-free",timeout=45)
+        trace=Path(os.environ["DIGIEYE_TEST_EVENT_LOG"])
+        offset=trace.stat().st_size
+        self.say("Hey Digi.",sample_rate=16000)
+        eventually(lambda:"session.opened" in trace.read_text()[offset:],"Wake did not open the voice connection",timeout=35)
+        self.check_outgoing_audio()
+        phone.adb("shell","input","keyevent","KEYCODE_ENDCALL")
+        eventually(lambda:any("source client=VOICE_RECOGNITION" in row and "pack:com.digieye " in row and "silenced:false" in row
+                              for row in phone.adb("shell","dumpsys","audio").splitlines()),
+                   "Wake microphone did not rearm after hangup",timeout=30)
+
     def test_default_call_speaker(self):
         # The runner validates this is the isolated AVD before exposing the modem.
         phone=self.phone
         phone.adb("shell","pm","grant","com.digieye","android.permission.CALL_PHONE")
         self.addCleanup(phone.adb,"shell","input","keyevent","KEYCODE_ENDCALL")
         self.start_voice()
+        self.check_outgoing_audio()
+
+    def check_outgoing_audio(self):
+        phone=self.phone
+        def answered_calls():
+            return phone.adb("shell","dumpsys","telecom").count(" - SET_ACTIVE (")
+        before_answer = answered_calls()
         self.follow_up("Call two zero two, five five five, zero one two three.")
         phone.control("Allow once",timeout=55)
         self.follow_up("Yes, go ahead.")
         eventually(lambda: "mCallState=2" in phone.adb("shell","dumpsys","telephony.registry"),
                    "Telecom did not place the reviewed simulated call",timeout=40)
         eventually(self.telecom_on_speaker,"Telecom did not report an active speaker route")
+        def call_microphone_available():
+            dump = phone.adb("shell","dumpsys","audio")
+            mute_state = next((line for line in dump.splitlines() if "mic mute FromSwitch=" in line), "")
+            return "from system=false" in mute_state and "=true" not in mute_state and not any(
+                "source client=" in line and "pack:com.digieye " in line and "silenced:false" in line
+                for line in dump.splitlines())
+        eventually(call_microphone_available,"DigiEye was still capturing during the outgoing call")
+        phone.adb("emu","gsm","accept","2025550123")
+        eventually(lambda: answered_calls() > before_answer, "Android never reported the simulated call as answered")
+        eventually(self.telecom_on_speaker,"Telecom lost the speaker route after answer")
+        self.assertTrue(call_microphone_available(),"DigiEye reclaimed the microphone after answer")
+
+    def test_recover_interrupted_named_call_approval(self):
+        phone=self.phone
+        phone.adb("shell","pm","grant","com.digieye","android.permission.CALL_PHONE")
+        phone.adb("shell","pm","grant","com.digieye","android.permission.READ_CALL_LOG")
+        self.addCleanup(phone.adb,"shell","input","keyevent","KEYCODE_ENDCALL")
+        raw_uri="content://com.android.contacts/raw_contacts"
+        def ids():
+            return set(re.findall(r"_id=(\d+)",phone.adb("shell","content","query","--uri",raw_uri,"--projection","_id")))
+        before=ids()
+        phone.adb("shell","content","insert","--uri",raw_uri,"--bind","account_type:n:","--bind","account_name:n:")
+        added=ids()-before
+        self.assertEqual(len(added),1)
+        raw_id=added.pop()
+        self.addCleanup(phone.adb,"shell","content","delete","--uri",raw_uri+"/"+raw_id)
+        for kind,value in [("name","Robin Lake"),("phone_v2","2025550123")]:
+            phone.adb("shell","content","insert","--uri","content://com.android.contacts/data",
+                      "--bind","raw_contact_id:i:"+raw_id,"--bind","mimetype:s:vnd.android.cursor.item/"+kind,
+                      "--bind","'data1:s:"+value+"'")
+        self.assertIn("display_name=Robin Lake", phone.adb("shell","content","query",
+                      "--uri","content://com.android.contacts/contacts","--projection","display_name"))
+        trace=Path(os.environ["DIGIEYE_TEST_EVENT_LOG"])
+        drop=Path(str(trace)+".drop")
+        self.addCleanup(drop.unlink,missing_ok=True)
+        self.start_voice()
+        self.follow_up("Please call Robin Lake from my contacts.")
+        phone.control("Allow once",timeout=40)
+        drop.touch()
+        def sessions():
+            return [json.loads(l) for l in trace.read_text().splitlines() if l.strip()]
+        eventually(lambda:any(e["type"]=="fixture.disconnect" for e in sessions()),"Fixture did not interrupt the first approval")
+        initial=max(e["session"] for e in sessions() if e["type"]=="fixture.disconnect")
+        eventually(lambda:any(e["session"]>initial and e["type"]=="tool.call" and e["data"]["name"]=="communicate"
+                              for e in sessions()),"Moto never re-presented the unexecuted call proposal",timeout=55)
+        phone.control("Allow once",timeout=25)
+        self.assertNotIn("mCallState=2",phone.adb("shell","dumpsys","telephony.registry"))
+        self.follow_up("Yes, please.")
+        eventually(lambda:"mCallState=2" in phone.adb("shell","dumpsys","telephony.registry"),
+                   "Telecom did not place the approved simulated call",timeout=40)
+        eventually(self.telecom_on_speaker,"The simulated outgoing call did not use speakerphone")
+        phone.adb("shell","input","keyevent","KEYCODE_ENDCALL")
+        eventually(lambda: "number=2025550123, type=2" in phone.adb("shell","content","query","--uri",
+                   "content://call_log/calls","--projection","number:type"),
+                   "Android call history did not record the intended outgoing number",timeout=12)
 
     def telecom_on_speaker(self):
         dump=self.phone.adb("shell","dumpsys","audio")
@@ -814,7 +972,10 @@ class VoiceJourneys(unittest.TestCase):
             time.sleep(1)
             self.assertTrue(wake_mic(), f"Listener released the microphone after {other!r}")
             self.assertEqual(before, session_count(), f"Unintended session after {other!r}")
-        for greeting, phrase in [("Hey Moto.", "Bye Moto."), ("Hi Moto.", "Adiós Moto.")]:
+        agent_request = "Could you close our conversation for me and leave hands-free on?"
+        for greeting, phrase in [("Hey Moto.", "Nothing, thanks. Bye Moto."),
+                                 ("Hey Moto.", "Okay, perfect. Thank you. That’s all set then. Bye Moto."),
+                                 ("Hi Moto.", "Adiós Moto."), ("Hey Moto.", agent_request)]:
             with listen(self.phone) as opened:
                 self.say(greeting,sample_rate=16000)
                 eventually(lambda:not wake_mic(),"Wake recognizer did not release the microphone")
@@ -824,8 +985,121 @@ class VoiceJourneys(unittest.TestCase):
                 self.follow_up(phrase)
                 eventually(wake_mic,"Farewell did not return the phone to the wake listener",timeout=24)
                 time.sleep(1)
+            if phrase == agent_request:
+                events = [json.loads(line) for line in trace.read_text().splitlines()]
+                self.assertTrue(any(event["session"] == session_count() and event["type"] == "tool.call" and
+                                    event["data"]["name"] == "end_voice" for event in events),
+                                "A conversational request to finish needs the agent end_voice action")
             self.assertTrue(has_farewell_chime(closed),"Missing falling end sound")
             self.assertTrue(locked())
+
+    def test_resume_contact_ringtone_from_earlier_conversations(self):
+        phone = self.phone
+        raw_uri = "content://com.android.contacts/raw_contacts"
+        def ids():
+            return set(re.findall(r"_id=(\d+)", phone.adb("shell","content","query","--uri",raw_uri,"--projection","_id")))
+        before = ids()
+        phone.adb("shell","content","insert","--uri",raw_uri,"--bind","account_type:n:","--bind","account_name:n:")
+        added = ids() - before
+        self.assertEqual(len(added), 1)
+        raw_id = added.pop()
+        self.addCleanup(phone.adb,"shell","content","delete","--uri",raw_uri+"/"+raw_id)
+        phone.adb("shell","content","insert","--uri","content://com.android.contacts/data",
+                  "--bind","raw_contact_id:i:"+raw_id,"--bind","mimetype:s:vnd.android.cursor.item/name","--bind","data1:s:Robin")
+        token = Path(os.environ["DIGIEYE_TEST_TOKEN_FILE"]).read_text().strip()
+        for index, request in enumerate(["Check Robin's current ringtone. Leave it as it is.", "Continue the earlier ringtone task."]):
+            started = int(time.time()*1000)-4000+index
+            snapshot = {"id":f"{started:x}-acdc0000000000","started":started,"ended":True,"version":1,
+                        "lines":[{"role":"You","text":request}]}
+            data = json.dumps({"action":"update","session":snapshot}).encode()
+            req = urllib.request.Request(f"http://127.0.0.1:{BACKEND_PORT}/history",data=data,
+                                        headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+            with urllib.request.urlopen(req,timeout=10) as result:
+                self.assertTrue(json.load(result)["ok"])
+        trace = Path(os.environ["DIGIEYE_TEST_EVENT_LOG"])
+        offset = trace.stat().st_size if trace.exists() else 0
+        def events():
+            with trace.open() as file:
+                file.seek(offset)
+                return [json.loads(line) for line in file if line.strip()]
+        self.start_voice()
+        with listen(phone) as audio:
+            self.follow_up("Continue the ringtone task from our last couple of conversations. Tell me what you can verify.")
+            def answered():
+                speech = "".join(e["data"] for e in events() if e["type"]=="session.output_transcript.delta").lower()
+                return "robin" in speech and "default" in speech
+            eventually(answered,"No spoken verification of the fixture contact's default ringtone",timeout=45)
+            time.sleep(2)
+        self.assert_spoken(audio,"default")
+        calls=[e["data"] for e in events() if e["type"]=="tool.call"]
+        self.assertTrue(any(c["name"]=="past_conversations" for c in calls))
+        self.assertTrue(any(c["name"]=="ringtones" and json.loads(c["args"]).get("action")=="check" for c in calls))
+        self.assertFalse(any(c["name"]=="ringtones" and json.loads(c["args"]).get("action")=="assign" for c in calls))
+        self.assertEqual(sum(e["type"]=="session.opened" for e in events()),1)
+
+    def test_home_rename_and_spoken_session_choices(self):
+        phone = self.phone
+        root = "files/digieye-home"
+        for name in ("Acorn","Cabinet","Maple"):
+            phone.adb("shell","run-as","com.digieye","mkdir","-p",root+"/"+name)
+        def names(folder=""):
+            return phone.adb("shell","run-as","com.digieye","ls",root+"/"+folder).splitlines()
+        self.start_voice()
+        self.follow_up("In DigiEye Home, rename the folder Acorn to Birch.")
+        eventually(lambda:"Birch" in names() and "Acorn" not in names(),"One explicit rename did not finish",timeout=35)
+        with listen(phone) as prompt:
+            self.follow_up("Move the folder Birch into Cabinet in DigiEye Home.")
+            phone.control("Allow once")
+            wait_for_speaker_pause(phone)
+        heard = spoken_text(prompt)
+        self.assertRegex(heard,r"\b(once|one time|one move|this move|this one)\b")
+        self.assertRegex(heard,r"\b(rest|all|similar|future|remaining)\b")
+        self.assertRegex(heard,r"\b(conversation|session)\b")
+        self.assertRegex(heard,r"\b(cancel|decline|no)\b")
+        self.assertIn("Birch",names())
+        self.say("Allow the rest.")
+        eventually(lambda:"Birch" in names("Cabinet"),"Spoken session choice did not allow the pending move")
+        self.follow_up("Also move the folder Maple into Cabinet.")
+        eventually(lambda:"Maple" in names("Cabinet"),"A second file move required another answer",timeout=35)
+
+    def test_interrupt_greeting_with_first_request(self):
+        # Prepare a short, complete request before opening the mic. A second
+        # utterance or trailing words after the greeting could mask lost input.
+        phone = self.phone
+        history = Path(os.environ["DIGIEYE_TEST_TOKEN_FILE"]).parent / ".env-companion/history.json"
+        trace = Path(os.environ["DIGIEYE_TEST_EVENT_LOG"])
+        offset = trace.stat().st_size if trace.exists() else 0
+        with tempfile.TemporaryDirectory() as temp:
+            aiff, wav = (Path(temp) / name for name in ("caller.aiff", "caller.wav"))
+            subprocess.run(["say","-v","Samantha","-r","195","-o",str(aiff),"Seven plus five?"],check=True)
+            subprocess.run(["afconvert","-f","WAVE","-d","LEI16@48000","-c","1",str(aiff),str(wav)],check=True)
+            phone.adb("push",str(wav),"/data/local/tmp/digieye-interrupt.wav")
+        phone.adb("logcat","-c")
+        with listen(phone) as audio:
+            phone.control("Talk to DigiEye",True)
+            deadline = time.monotonic() + 25
+            while "start to greeting playback" not in phone.adb("logcat","-d","-s","ReactNativeJS:I"):
+                self.assertLess(time.monotonic(),deadline,"No greeting playback marker")
+                time.sleep(.035)
+            phone.adb("shell","tinyplay","/data/local/tmp/digieye-interrupt.wav","-D","1","-d","1")
+            def reply():
+                with trace.open() as journal:
+                    journal.seek(offset)
+                    entries = [json.loads(line) for line in journal if line.strip()]
+                caller = "".join(e["data"] for e in entries if e["type"]=="session.input_transcript.delta").lower()
+                answer = "".join(e["data"] for e in entries if e["type"]=="session.output_transcript.delta").lower()
+                return re.search(r"\b(7|seven)\b",caller) and re.search(r"\b(12|twelve)\b",answer)
+            eventually(reply,"Digi never answered the overlapping first request",timeout=20)
+            time.sleep(1)
+        self.assertRegex(spoken_text(audio),r"\b(twelve|12)\b")
+        def interrupted():
+            sessions = json.loads(history.read_text())["sessions"]
+            lines = max(sessions,key=lambda s:s["started"])["lines"]
+            self.voice_timings = [l["text"] for l in lines if l["role"]=="Phone" and l["text"].startswith("Voice timing · ")]
+            return (any(l["text"]=="Greeting interrupted by caller speech." for l in lines)
+                    and any("reply transcript" in line for line in self.voice_timings))
+        eventually(interrupted,"No greeting interruption and reply timing in the conversation log")
+        print("  " + "; ".join(self.voice_timings),flush=True)
 
     def test_recovers_unfinished_lookup_without_another_utterance(self):
         trace = Path(os.environ["DIGIEYE_TEST_EVENT_LOG"])
@@ -843,6 +1117,13 @@ class VoiceJourneys(unittest.TestCase):
             with wave.open(str(reference)) as audio:
                 score = agreement(audio.readframes(audio.getnframes()), opening, audio.getframerate())
         self.assertGreaterEqual(score, .80, "The caller did not hear Moto’s greeting before speaking")
+        history = Path(os.environ["DIGIEYE_TEST_TOKEN_FILE"]).parent / ".env-companion/history.json"
+        def greeting_on_speaker():
+            if not history.exists(): return False
+            sessions = json.loads(history.read_text())["sessions"]
+            return bool(sessions) and any(line["text"] == "Greeting playback route · speakerphone"
+                                          for line in sessions[0]["lines"])
+        eventually(greeting_on_speaker, "Android did not report the built-in speaker for the greeting audio track")
         initial = max(e["session"] for e in events() if e["type"] == "session.started")
         self.say("Search the news for the city museum. Tell me what happened there.")
         eventually(lambda:any(e["type"]=="tool.call" and e["session"] == initial and e["data"]["name"]=="web_lookup"
@@ -1050,6 +1331,53 @@ class VoiceJourneys(unittest.TestCase):
             return "blue folder" in phone.adb("exec-out","run-as","com.digieye","cat","files/digieye-home/"+items[0]).lower()
         eventually(saved, "The requested file did not contain the memo", timeout=65)
 
+    def test_message_alert_uses_notification_volume(self):
+        phone = self.phone
+        phone.adb("shell","cmd","notification","allow_listener","com.digieye/com.digieye.accessibility.DigiEyeNotificationListener")
+        sms_app = phone.adb("shell","cmd","role","get-role-holders","android.app.role.SMS").strip()
+        fixture = "com.digieye.accessibility.test"
+        # The stock AOSP inbox receives SMS but can suppress its own notification.
+        # Exercise Android delivery using a silent, test-only default SMS app.
+        def choose_sms(package):
+            phone.adb("shell","cmd","role","add-role-holder","android.app.role.SMS",package)
+        self.addCleanup(choose_sms,sms_app)
+        choose_sms(fixture)
+        self.assertEqual(phone.adb("shell","cmd","role","get-role-holders","android.app.role.SMS").strip(),fixture)
+        phone.adb("shell","pm","grant",fixture,"android.permission.POST_NOTIFICATIONS")
+        phone.adb("shell","am","start","-n",fixture+"/android.app.Activity")
+        phone.adb("shell","input","keyevent","KEYCODE_BACK")
+        self.arm_and_lock()
+        # The old player went silent with media muted. Independently check its actual speaker output.
+        def volume(stream):
+            result = phone.adb("shell","cmd","media_session","volume","--stream",str(stream),"--get")
+            return re.search(r"volume is (\d+)", result).group(1)
+        def set_volume(stream,value):
+            phone.adb("shell","cmd","media_session","volume","--stream",str(stream),"--set",str(value))
+        for stream, level in [(3,0),(5,5)]:
+            self.addCleanup(set_volume,stream,volume(stream))
+            set_volume(stream,level)
+        self.assertEqual(volume(3),"0")
+        def notification_plays():
+            return phone.adb("logcat","-d","-s","DigiEyeAudio:I").count("Playback usage=5 device=2")
+        prior_plays = notification_plays()
+        with listen(phone) as audio:
+            phone.adb("emu","sms","send","2025550127","Synthetic incoming message.")
+            eventually(lambda: notification_plays() > prior_plays,
+                       "The incoming SMS did not start notification playback on Android’s speaker", timeout=24)
+            time.sleep(3)
+        self.check_message_audio(audio,"new_sms")
+
+    def check_message_audio(self,audio,clip):
+        from acoustic import agreement
+        with tempfile.TemporaryDirectory() as directory:
+            reference = Path(directory) / "notification.wav"
+            source = ROOT/"modules/accessibility-capture/android/src/main/res/raw"/(clip+".mp3")
+            subprocess.run(["afconvert","-f","WAVE","-d","LEI16@24000","-c","1",str(source),str(reference)],check=True)
+            with wave.open(str(reference)) as sample:
+                similarity = agreement(sample.readframes(sample.getnframes()),audio,sample.getframerate())
+        self.assertGreaterEqual(similarity,.80,"Message cue was not audible: "+clip)
+        print("  Locked message cue to speaker:",clip,similarity,flush=True)
+
     def test_read_incoming_sms(self):
         self.phone.adb("shell", "pm", "grant", "com.digieye", "android.permission.READ_SMS")
         self.phone.adb("emu", "sms", "send", "2025550127", "The picnic is at Willow Park.")
@@ -1066,6 +1394,109 @@ class VoiceJourneys(unittest.TestCase):
             eventually(finished_reading, "The assistant did not read the message body", timeout=40)
             time.sleep(1)
         self.assert_spoken(audio, "willow park")
+
+    def install_whatsapp_fixture(self):
+        phone = self.phone
+        self.assertTrue(phone.serial.startswith("emulator-"))
+        self.assertEqual(phone.adb("shell","pm","list","packages","com.whatsapp").strip(),"")
+        subprocess.run([str(ROOT/"android/gradlew"),"-p",str(ROOT/"android"),":accessibility-capture:assembleDebugAndroidTest",
+                        "-PdigieyeWhatsAppCallFixture","-PreactNativeArchitectures=arm64-v8a"],check=True,
+                       stdout=subprocess.DEVNULL,timeout=180)
+        apk = ROOT/"modules/accessibility-capture/android/build/outputs/apk/androidTest/debug/accessibility-capture-debug-androidTest.apk"
+        self.assertIn("Success",phone.adb("install","-t",str(apk)))
+        self.addCleanup(phone.adb,"uninstall","com.whatsapp")
+        phone.adb("shell","pm","grant","com.whatsapp","android.permission.POST_NOTIFICATIONS")
+        phone.adb("shell","cmd","notification","allow_listener","com.digieye/com.digieye.accessibility.DigiEyeNotificationListener")
+    def test_whatsapp_message_announcements(self):
+        self.install_whatsapp_fixture()
+        phone = self.phone
+        locked = self.arm_and_lock()
+        def send(style):
+            phone.adb("shell","am","broadcast","-f","32","-a","CHAT","--es","style",style,
+                      "-n","com.whatsapp/com.digieye.accessibility.FixtureCallReceiver")
+        def plays():
+            return phone.adb("logcat","-d","-s","DigiEyeAudio:I").count("Playback usage=5 device=2")
+        for style in ("summary","child","both"):
+            before = plays()
+            with listen(phone) as audio:
+                eventually(lambda:len(audio)>=24000,"Speaker capture did not start",timeout=6)
+                send(style)
+                eventually(lambda: plays() > before,style+" never played on the locked phone speaker",timeout=10)
+                time.sleep(3)
+            self.assertEqual(plays(),before+1,"Duplicate cue for " + style)
+            self.check_message_audio(audio,"new_whatsapp")
+        self.assertTrue(locked())
+        phone.adb("shell","cmd","notification","set_dnd","none")
+        try:
+            before = plays()
+            send("summary")
+            eventually(lambda:"Message cue skipped: do_not_disturb" in phone.adb("logcat","-d","-s","DigiEyeNotifListener:D"),"DND did not suppress the message cue")
+            self.assertEqual(plays(),before)
+        finally:
+            phone.adb("shell","cmd","notification","set_dnd","all")
+        trace=Path(os.environ["DIGIEYE_TEST_EVENT_LOG"])
+        offset=trace.stat().st_size
+        self.say("Hey Digi.",sample_rate=16000)
+        eventually(lambda: "session.opened" in trace.read_text()[offset:],"No active voice session",timeout=40)
+        self.follow_up("Pause message announcements for one hour.")
+        def prefs():
+            return ET.fromstring(phone.adb("exec-out","run-as","com.digieye","cat","shared_prefs/digieye_config.xml"))
+        eventually(lambda:prefs().find("long[@name='message_alerts_pause_until']") is not None,"Voice did not pause the alerts",timeout=40)
+        until = int(prefs().find("long[@name='message_alerts_pause_until']").get("value"))
+        self.assertTrue(3500 < until/1000-time.time() < 3610)
+        wait_for_speaker_pause(phone)
+        phone.say("Vuelve a activar los avisos de mensajes.",voice="Paulina")
+        eventually(lambda: prefs().find("long[@name='message_alerts_pause_until']") is None,"Spanish voice request did not resume alerts",timeout=40)
+
+    def test_whatsapp_call_notification(self):
+        self.install_whatsapp_fixture()
+        phone = self.phone
+        locked = self.arm_and_lock()
+        def logged(tag, text):
+            return phone.adb("logcat","-d","-s",tag+":I").count(text)
+        phone.adb("shell","settings","put","secure","enabled_accessibility_services",
+                  "com.digieye/com.digieye.accessibility.DigiEyeAccessibilityService")
+        for phrase, decision, style in [("Answer.", "ANSWER", "structured"), ("Decline.", "DECLINE", "structured"),
+                                        ("Decline.", "DECLINE", "legacy"),
+                                        ("Answer.", "ANSWER", "screen")]:
+            prior = logged("FixtureCall","Received "+decision)
+            direct = logged("DigiEyeCall","WhatsApp · used notification action")
+            ready = logged("DigiEyeCall","Incoming call voice control listening")
+            wake = logged("DigiEyeWake","Wake microphone armed")
+            named = style == "structured"
+            start_ring = ("shell","am","broadcast","-f","32","-a","RING","--es","style",style,
+                          "-n","com.whatsapp/com.digieye.accessibility.FixtureCallReceiver")
+            named_before = logged("DigiEyeCall", "named announcement requested")
+            playing = logged("DigiEyeAudio", "Playback usage=6 device=2")
+            with listen(phone) if named and decision == "ANSWER" else contextlib.nullcontext() as audio:
+                phone.adb(*start_ring)
+                eventually(lambda: logged("DigiEyeCall","Incoming call voice control listening") > ready,
+                           "No call listener for the WhatsApp-format notification")
+                if named:
+                    eventually(lambda: logged("DigiEyeAudio", "Playback usage=6 device=2") > playing,
+                               "No audible WhatsApp announcement on the speaker")
+                    phone.adb(*start_ring)  # WhatsApp can repost the same call while it rings.
+                    self.assertEqual(logged("DigiEyeCall", "named announcement requested"), named_before + 1)
+                if audio is not None:
+                    time.sleep(2.5)
+            if audio is not None:
+                self.assert_spoken(audio, "robin")
+            if not named:
+                time.sleep(1.6)
+            self.assertEqual(logged("FixtureCall","Received "+decision),prior)
+            if style == "structured" and decision == "ANSWER":
+                actions = logged("FixtureCall","Received ")
+                self.say("Don't answer.", sample_rate=16000, level_db=-18, noise_db=12, ringing=True)
+                time.sleep(1.5)
+                self.assertEqual(logged("FixtureCall","Received "),actions,"A negated request acted on the call")
+            self.say(phrase, sample_rate=16000, level_db=-18 if style == "structured" else 0,
+                     noise_db=12 if style == "structured" else None, ringing=style == "structured")
+            eventually(lambda: logged("FixtureCall","Received "+decision) == prior+1,"Wrong or missing WhatsApp action")
+            if style == "structured":
+                self.assertGreater(logged("DigiEyeCall","WhatsApp · used notification action"), direct,
+                                   "Moto bypassed the grouped WhatsApp notification")
+            eventually(lambda: logged("DigiEyeWake","Wake microphone armed") > wake,"Wake did not return after the call")
+            self.assertTrue(locked())
 
     def test_answer_incoming_call(self):
         self.answer_fixture_call()
@@ -1086,14 +1517,6 @@ class VoiceJourneys(unittest.TestCase):
             phone.adb("shell","content","insert","--uri","content://com.android.contacts/data",
                       "--bind","raw_contact_id:i:"+raw_id,"--bind","mimetype:s:vnd.android.cursor.item/"+kind,
                       "--bind","data1:s:"+value)
-        # The caller-name row can be partially clipped behind the fixed navigation bar.
-        # Scroll it into the middle of the setup page, then verify the actual opt-in.
-        phone.adb("shell","input","swipe","540","1700","540","1050","350")
-        phone.control("Speak caller names with Digi’s voice",True)
-        eventually(lambda: 'name="callerVoiceNames" value="true"' in phone.adb(
-            "shell","run-as","com.digieye","cat","shared_prefs/live_workspace.xml"),
-            "The fixture did not enable caller-name announcements")
-        phone.adb("shell","input","swipe","540","650","540","1800","300")
         self.answer_fixture_call("robin")
 
     def answer_fixture_call(self, expected_name=None):
@@ -1111,21 +1534,29 @@ class VoiceJourneys(unittest.TestCase):
             eventually(lambda: "mCallState=0" in call_state() and "mCallState=1" not in call_state() and
                        "mCallState=2" not in call_state(), "Fixture failed to hang up",timeout=12)
         self.addCleanup(hang_up)
+        def ring_playbacks():
+            return phone.adb("logcat","-d","-s","DigiEyeAudio:I").count("Playback usage=6 device=2")
+        prior = ring_playbacks()
         with listen(phone) as audio:
             phone.adb("emu", "gsm", "call", number)
             eventually(lambda: "mCallState=1" in call_state(), "Android Telecom never reported ringing")
-            # Wait for audible speech and the answer recognizer. Cloud-rendered caller names
-            # take variable time, and Android disables this recognizer during the readback.
-            eventually(lambda: len(audio)>96000 and max(map(abs,array.array("h",audio[-24000:])),default=0)>300,
-                       "No incoming call audio",timeout=12)
-            time.sleep(1)
-            eventually(lambda:any("source client=VOICE_RECOGNITION" in line and "pack:com.digieye" in line and "silenced:false" in line
+            eventually(lambda: ring_playbacks() > prior, "Incoming call announcement did not start on speaker",timeout=15)
+            eventually(lambda:any("source client=VOICE_COMMUNICATION" in line and "pack:com.digieye" in line and "silenced:false" in line
                                   for line in phone.adb("shell","dumpsys","audio").splitlines()),
-                       "Answer microphone did not open after the announcement",timeout=20)
+                       "Answer microphone did not open while ringing",timeout=10)
+            # The recognizer is ready before the speaker has finished the caller's name.
+            time.sleep(2.5 if expected_name else 1.4)
         announcement = spoken_text(audio)
         self.assertIn("incoming call", announcement)
         if expected_name: self.assertIn(expected_name, announcement)
-        self.say("Answer phone.", sample_rate=16000)
+        self.assertIn("mCallState=1", call_state(), "Moto answered its own announcement")
+        if not expected_name:
+            self.say("Do not answer.", sample_rate=16000, level_db=-18, noise_db=12, ringing=True)
+            time.sleep(1)
+            self.assertIn("mCallState=1", call_state(), "Negated speech answered a cellular call")
+        self.say("Pick it up please." if expected_name else "Answer.", sample_rate=16000,
+                 level_db=0 if expected_name else -18, noise_db=None if expected_name else 12,
+                 ringing=not expected_name)
         eventually(lambda: "mCallState=2" in call_state(), "The incoming call was not answered")
         eventually(self.telecom_on_speaker,"The answered call stayed on the earpiece",timeout=12)
         time.sleep(2)
@@ -1356,6 +1787,7 @@ class EvidenceResult(unittest.TextTestResult):
         self.cases[test.id().split(".")[-1]] = {
             "passed": failed is None, "elapsed_seconds": round(time.monotonic() - self.start, 1),
             "clarifications": getattr(test, "clarifications", 0),
+            **({"voice_timings": test.voice_timings} if hasattr(test,"voice_timings") else {}),
             **({"failure": failed.strip().splitlines()[-1]} if failed else {}),
         }
         if failed:
@@ -1374,12 +1806,22 @@ if __name__ == "__main__":
     modified = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT))
     runner = unittest.TextTestRunner(verbosity=2, resultclass=EvidenceResult)
     result = unittest.main(argv=["journeys", *cases], testRunner=runner, exit=False).result
+    passed = result.wasSuccessful() and result.testsRun > 0
+    latency = None
+    if passed and not cases:
+        archive = Path(os.environ["DIGIEYE_TEST_TOKEN_FILE"]).parent / ".env-companion/history.json"
+        gate = subprocess.run(["node",str(ROOT / "scripts/voice/latency.mjs"),str(archive),"--check","--json"],
+                              text=True,stdout=subprocess.PIPE)
+        latency = json.loads(gate.stdout) if gate.stdout.strip() else []
+        print("Voice latency gate", latency, flush=True)
+        passed = gate.returncode == 0
     if args.report:
         args.report.write_text(json.dumps({
             "commit": revision,
             "started_unix": started, "elapsed_seconds": round(time.time() - started, 1),
-            "run": result.testsRun, "passed": result.wasSuccessful(), "cases": result.cases,
+            "run": result.testsRun, "passed": passed, "cases": result.cases,
+            **({"latency":latency} if latency is not None else {}),
             "worktree_modified": modified,
             "failures": {case.id(): error for case, error in result.errors + result.failures},
         }, indent=2) + "\n")
-    raise SystemExit(0 if result.wasSuccessful() and result.testsRun else 1)
+    raise SystemExit(0 if passed else 1)

@@ -75,3 +75,22 @@ test("calibration sync preserves a validated profile, detects stale replacement 
   h.setWakeProfile(null,1);
   assert.deepEqual(h.phone({action:"assistant_name",wakeRevision:1}).wakeProfile,{revision:2,profile:null});
 });
+
+test("an archive outage identifies the unavailable feature without reporting an empty history", async()=>{
+  const request=new Request(companionOrigin+"/api/archive?op=history",{headers:{cookie:"digieye="+"a".repeat(64)}});
+  const response=await handleArchive(request,async()=>{throw Error("fixture storage unavailable")});
+  assert.equal(response.status,503);
+  const body=await response.json();
+  assert.equal(body.code,"history_unavailable");
+  assert.equal(body.sessions,undefined);
+});
+
+test("a storage outage while checking a connected account never prompts for a new login", async t=>{
+  const {createProviders}=await import("../server/providers.mjs");
+  const failure=Error("fixture storage unavailable");
+  const accounts=createProviders({read:async()=>{throw failure}});
+  const previous=process.env.DIGIEYE_GOOGLE_CLIENT_ID;
+  process.env.DIGIEYE_GOOGLE_CLIENT_ID="fixture";
+  t.after(()=>{if(previous===undefined)delete process.env.DIGIEYE_GOOGLE_CLIENT_ID;else process.env.DIGIEYE_GOOGLE_CLIENT_ID=previous});
+  await assert.rejects(accounts.providerAction("status",{}),e=>e===failure);
+});

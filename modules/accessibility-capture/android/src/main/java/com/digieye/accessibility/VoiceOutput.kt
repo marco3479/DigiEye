@@ -10,7 +10,7 @@ import expo.modules.kotlin.Promise
 import java.io.File
 
 /** One audible output at a time. Late network responses cannot speak after a session ends. */
-internal class VoiceOutput {
+internal class VoiceOutput(private val context: Context, private val usage: Int = AudioAttributes.USAGE_VOICE_COMMUNICATION) {
     private val main = Handler(Looper.getMainLooper())
     private var generation = 0
     private var player: MediaPlayer? = null
@@ -26,16 +26,28 @@ internal class VoiceOutput {
         pending = null
     }
 
-    private fun play(id: Int, conversation: Boolean, source: (MediaPlayer) -> Unit) {
+    private fun play(id: Int, source: (MediaPlayer) -> Unit) {
         if (id != generation) return
         try {
             val audio = MediaPlayer()
             player = audio
-            val usage = if (conversation) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA
             audio.setAudioAttributes(AudioAttributes.Builder().setUsage(usage)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             source(audio)
-            audio.setOnPreparedListener { if (generation == id) it.start() }
+            audio.setOnPreparedListener {
+                if (generation == id) {
+                    if (android.os.Build.VERSION.SDK_INT >= 28) {
+                        DigiEyeOutput.device(context)?.let { device ->
+                            if (!it.setPreferredDevice(device)) android.util.Log.w("DigiEyeAudio","Player declined output type ${device.type}")
+                        }
+                    }
+                    it.start()
+                    if (android.os.Build.VERSION.SDK_INT >= 28) main.postDelayed({
+                        if (generation == id && it.isPlaying)
+                            android.util.Log.i("DigiEyeAudio","Playback usage=$usage device=${it.routedDevice?.type}")
+                    },120)
+                }
+            }
             audio.setOnCompletionListener { if (generation == id) complete(true) }
             audio.setOnErrorListener { _, _, _ -> if (generation == id) complete(false); true }
             audio.prepareAsync()
@@ -52,18 +64,18 @@ internal class VoiceOutput {
     fun clip(context: Context, resource: Int, done: (() -> Unit)? = null) {
         stop()
         finished = done
-        play(generation, false) { p ->
+        play(generation) { p ->
             context.resources.openRawResourceFd(resource).use { p.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
         }
     }
 
-    fun memo(file: File, conversation: Boolean, result: Promise) {
+    fun memo(file: File, result: Promise) {
         stop()
         pending = result
-        play(generation, conversation) { it.setDataSource(file.absolutePath) }
+        play(generation) { it.setDataSource(file.absolutePath) }
     }
 
-    fun say(conversation: Boolean, result: Promise?, done: (() -> Unit)? = null, fallback: (() -> Unit)? = null, fetch: () -> ByteArray) {
+    fun say(result: Promise?, done: (() -> Unit)? = null, fallback: (() -> Unit)? = null, fetch: () -> ByteArray) {
         if (result == null && pending != null) return
         stop()
         pending = result
@@ -74,7 +86,7 @@ internal class VoiceOutput {
             try {
                 val bytes = fetch()
                 main.post {
-                    play(id, conversation) { player ->
+                    play(id) { player ->
                         player.setDataSource(object : MediaDataSource() {
                             override fun getSize() = bytes.size.toLong()
                             override fun close() {}

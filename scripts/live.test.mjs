@@ -44,7 +44,7 @@ test("overlapping delegations, split outputs and replays execute each tool call 
   assert.deepEqual(collect("one", "response.done", null, [call("a")]), []);
 });
 test("spoken approval accepts complete, unambiguous commands only", () => {
-  for (const phrase of ["Confirm action.","Yes, go ahead.","Sí, dale.","Claro, por favor."]) assert.equal(reviewAnswer(phrase), true);
+  for (const phrase of ["Confirm action.","Yes, please.","Yes, go ahead.","Sí, dale.","Claro, por favor."]) assert.equal(reviewAnswer(phrase), true);
   assert.equal(reviewAnswer(" Cancel action!"), false);
   for (const words of ["no", "do not confirm action", "change the number"]) assert.equal(reviewAnswer(words), false);
   for (const words of ["yes, but wait","¿Sí?","sí, pero cambia el nombre","confirm action tomorrow",""]) assert.equal(reviewAnswer(words), undefined);
@@ -65,4 +65,11 @@ test("reading a named note leaves the selected draft and its undo intact", () =>
   assert.match(editNote(book, { action: "read", title: "missing" }), /not found/);
   assert.match(editNote(book, { action: "append", title: "Trips", text: "Oops" }), /Open Trips/);
   assert.deepEqual(book, before);
+});
+
+test("spoken approvals distinguish a session choice from one action and from a question",()=>{
+  for(const reply of ["Just once","Solo una vez","Allow once"]) assert.equal(reviewAnswer(reply),true);
+  for(const reply of ["The rest","El resto","Allow file moves for this conversation","Allow the rest of the file moves this conversation","Sí, permite el resto de los movimientos de archivos en esta conversación"]) assert.equal(approveGroup(reply,"file moves"),true);
+  assert.equal(approveGroup("Allow file moves for this conversation","contact edits"),false);
+  assert.equal(approveGroup("Allow file moves for this conversation?","file moves"),false);
 });

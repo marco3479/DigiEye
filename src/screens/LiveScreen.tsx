@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import {  AppState, BackHandler, Modal, PermissionsAndroid, Platform, Pressable, ScrollView, Text, TextInput, Vibration, View } from "react-native";
 import {SafeAreaView} from "react-native-safe-area-context";
 import {StatusBar} from "expo-status-bar";
-import {createAudioPlayer} from "expo-audio";
 import {Action, Icon, IconName, Mark, Row, Wave} from "./voiceUI";
 import {useTheme} from "./theme";
 import ConversationHistory from "./ConversationHistory";
@@ -17,7 +16,7 @@ import {syncAssistantName} from "../live/assistantName";
 import { lessons } from "../live/help";
 import {explicitMemory} from "../live/personalMemory";
 import { LiveSession, voiceSetupError } from "../live/session";
-import { awaitingPermission, microphone, notes, runTool, readMemo, refineMemo, transcribe } from "../live/actions";
+import { microphone, notes, runTool, readMemo, refineMemo, transcribe } from "../live/actions";
 
 
 export default function LiveScreen({ legacy }: { legacy: () => void }) {
@@ -60,6 +59,9 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
   const enabling = useRef(false);
   const [muted, setMuted] = useState(false);
   const [recording, setRecording] = useState(false);
+  useEffect(() => {
+    Phone.quickVoiceState(recording ? "memo" : active ? (muted ? "muted" : "live") : "idle");
+  }, [recording, active, muted]);
   const session = useRef<LiveSession | null>(null);
   const journal = useRef<ConversationLog | null>(null);
   const memo = useRef(false);
@@ -107,17 +109,25 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
   const allowedGroups = useRef(new Set<ReviewScope>());
   function ask(title: string, detail: string, spokenDetail?: string, scope?: ReviewScope): Promise<boolean> {
     const live = session.current;
-    if (!live || pending.current || reviewGate.current.waiting) return Promise.resolve(false);
+    if (!live) return Promise.reject(Error("Voice is unavailable. The phone action has not started."));
+    if (pending.current) return Promise.reject(Error("Another proposal is awaiting an answer. This action has not started."));
+    if (reviewGate.current.waiting) return Promise.resolve(false);
     if (!Phone.batchReviews()) scope = undefined;
     if (scope && allowedGroups.current.has(scope)) return Promise.resolve(true);
-    return new Promise(resolve => {
+    return new Promise((resolve,reject) => {
       const entry: Review = {title, detail, spokenDetail, scope, finish: (approved) => {
         if (pending.current !== entry) return;
-        if (!approved) reviewGate.current.cancelled();
+        if (approved===false) reviewGate.current.cancelled();
+        live.clearApproval();
         heard.current++;
         transcript.current = "";
         pending.current = null;
         setReview(null);
+        if (approved==="interrupted") {
+          journal.current?.add("Phone","Approval interrupted before execution: "+title,true);
+          reject(Error("The approval was interrupted. The action did not start. Present a fresh proposal for the caller."));
+          return;
+        }
         journal.current?.add("Phone", approved ? "Approved: "+title : "Cancelled: "+title,true);
         resolve(approved);
       }};
@@ -125,11 +135,11 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
       transcript.current = "";
       pending.current = entry;
       setReview(entry);
-      setReviewStatus("May I go ahead? You can say yes, no, or ask a question.");
+      setReviewStatus(scope ? "Say “just once,” “allow the rest” for "+scope+" this conversation, or “cancel.”" : "May I go ahead? You can say yes, no, or ask a question.");
       const proposal = title+" "+(spokenDetail ?? detail);
       journal.current?.add("Phone","Requested approval: "+title+" "+detail,true);
       try { live.askApproval(proposal,scope); }
-      catch (error) { debugError("approval.present",error); setStatus("Could not present this proposal. Ask for smaller changes."); entry.finish(false); }
+      catch (error) { debugError("approval.present",error); setStatus("Voice approval was interrupted before the action started."); entry.finish("interrupted"); }
     });
   }
   const memoRequest = useRef<{session:LiveSession; result:Promise<string>} | null>(null);
@@ -170,12 +180,11 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
     const route = routeCommand(speech.text);
     if (endsVoice(speech.text,nameRef.current) || (route && !entry)) {
       void Phone.waitForVoiceTimer(/^(?:bye|by|buy)[.! ]*$/i.test(speech.text.trim()) ? 1000 : 450).then(() => {
-        if (generation !== speech.generation || session.current !== live || pending.current !== entry) return;
+        if (generation !== speech.generation || session.current !== live || (route && pending.current !== entry)) return;
         if (route) {
           const receipt = Phone.voiceAudioRoute(route);
           journal.current?.add("Phone", receipt+" (local voice control, "+(Date.now()-now)+" ms after transcript)", true);
-        } else if (armed.current && endsHandsFree(speech.text)) disableHandsFree();
-        else stop();
+        } else endFromFarewell("caller transcript", endsHandsFree(speech.text));
       });
     }
     transcript.current += fragment;
@@ -193,8 +202,7 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
       transcript.current = "";
       if (live !== session.current || pending.current !== entry) return;
       if (endsHandsFree(utterance) || endsVoice(utterance,nameRef.current)) {
-        if (armed.current && endsHandsFree(utterance)) disableHandsFree();
-        else stop();
+        endFromFarewell("caller transcript", endsHandsFree(utterance));
         return;
       }
       if (/^(?:ask (?:me )?(?:every time|again)|revoke (?:session )?permissions|preg[uú]ntame (?:cada vez|de nuevo))[.! ]*$/i.test(utterance.trim())) {
@@ -222,7 +230,7 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
         return;
       }
       const answer = reviewAnswer(utterance);
-      if (entry.scope && approveGroup(utterance)) {
+      if (entry.scope && approveGroup(utterance,entry.scope)) {
         allowedGroups.current.add(entry.scope);
         journal.current?.add("Phone","Allowed for this conversation: "+entry.scope,true);
         entry.finish(true);
@@ -279,12 +287,18 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
     setHandsFree("off");
     stop("Hands-free and voice off.");
   }
+  function endFromFarewell(source: string, disableWake: boolean) {
+    if (!session.current) return;
+    journal.current?.add("Phone", "Ending voice session · " + source, true);
+    if (armed.current && disableWake) disableHandsFree();
+    else stop();
+  }
   function stop(message = "Microphone off.", announce = true, rearm = true) {
     Phone.stopOutput();
     playback.current = null;
     heard.current++;
     transcript.current = "";
-    pending.current?.finish(false);
+    pending.current?.finish("interrupted");
     reviewGate.current = new ReviewGate();
     allowedGroups.current.clear();
     mutedRef.current = false;
@@ -294,7 +308,7 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
     session.current = null;
     starting.current = null;
     const transportFailure = /^Voice (connection|session closed unexpectedly|service (?:reported|interrupted|did not resume))/.test(message);
-    previous?.close(transportFailure);
+    previous?.close(transportFailure || !rearm);
     const farewell=announce && !!previous && (message==="Microphone off." || message==="Hands-free and voice off.");
     const generation=routeGeneration.current;
     if (farewell) {
@@ -401,6 +415,7 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
       if (fromWake && armed.current && !memo.current && !session.current) void Phone.handsFreeMode("wake").catch(error=>{debugError("wake.restore",error);setStatus("Reopen DigiEye to resume hands-free.");});
       return;
     }
+    const requestedAt = performance.now();
     const ticket = Symbol();
     starting.current = ticket;
     let live: LiveSession | undefined;
@@ -412,15 +427,16 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
       if (armed.current) await Phone.handsFreeMode("conversation");
       if (starting.current !== ticket || phoneCall.current || (fromWake && !armed.current)) return;
       routeGeneration.current++;
-      Phone.voiceAudioRoute("start");
+      const initialRoute = Phone.voiceAudioRoute("start");
       const log = new ConversationLog(() => {if (mounted.current) setStatus("Conversation history could not sync. Check the phone’s internet connection.");});
       journal.current = log;
+      log.add("Phone","Conversation audio · "+initialRoute,true);
       if (fromWake && wakeDetail) log.add("Phone",wakeDetail,true);
       live = new LiveSession(message => {
         if (session.current !== live) return;
         if (message === "Reconnecting voice." || message === "Task interrupted.") {
           if (message === "Reconnecting voice.") setConnected(false);
-          pending.current?.finish(false);
+          pending.current?.finish("interrupted");
           allowedGroups.current.clear();
           reviewGate.current = new ReviewGate();
           heard.current++;
@@ -446,7 +462,7 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
           }
           if (name === "end_voice") {
             const switchOff = endsHandsFree(transcript.current) || (args.disable_wake && endsHandsFree(controlSpeech.current.text));
-            if (armed.current && switchOff) disableHandsFree(); else stop();
+            if (current() && session.current === live) endFromFarewell("agent end_voice", !!switchOff);
             return "Voice ended.";
           }
           if (name === "memo" && args.action === "play" && current()) return playMemo(args.id);
@@ -467,18 +483,43 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
               log.add("Phone",receipt,true);
               return receipt;
             }
+            let grantedScope:ReviewScope|undefined;
+            const reviewAction:typeof ask = async (title,detail,spoken,scope) => {
+              const approved=await ask(title,detail,spoken,scope);
+              if (approved && scope && Phone.batchReviews() && allowedGroups.current.has(scope)) grantedScope=scope;
+              return approved;
+            };
             const result = name === "memo" && args.action === "record" && live
               ? await requestRecording(live,args)
-              : await runTool(name, args, current, record, ask, armed.current, summary=>log.add("Phone",summary,true));
+              : await runTool(name, args, current, record, reviewAction, armed.current, summary=>log.add("Phone",summary,true), async approved => {
+                if (!live || session.current !== live || !current()) return "Call cancelled before dialing.";
+                // Release WebRTC capture AND playout before Telecom starts its call audio.
+                live.close(true);
+                let dispatched = false;
+                try {
+                  Phone.stopOutput();
+                  Phone.voiceAudioRoute("end");
+                  log.add("Phone","Released Moto voice audio before dialing.",true);
+                  const receipt = await Phone.phoneAction("communicate",JSON.stringify(approved));
+                  dispatched = true;
+                  log.add("Phone",receipt,true);
+                  return receipt;
+                } catch (error) {
+                  debugError("call.dispatch",error,log);
+                  throw error;
+                } finally {
+                  if (session.current === live) stop(dispatched ? "Phone call requested." : "Couldn’t start the phone call.",false,!dispatched && !phoneCall.current);
+                }
+              });
             if (name === "web_lookup" || name === "weather") {
               const data = JSON.parse(result);
               const sources = Array.isArray(data.sources) ? data.sources : [];
               if (sources.length) log.add("Phone","Web sources ("+((Date.now()-startedAt)/1000).toFixed(1)+" s): "+sources.map((s:{url?:string;title:string})=>s.url || s.title).join(" "),true);
             }
             if (["device_api","battery"].includes(name)) log.add("Phone", "Read Android "+name+" information.",true);
-            if ((name==="ringtones" && args.action==="assign") || name==="communicate" ||
+            if (name==="group_ringtone" || (name==="ringtones" && args.action==="assign") || name==="communicate" ||
                 (name==="contact" && ["add","update"].includes(args.action)) || name === "audio_route" || (name === "home_files" && ["create_file","create_folder","move","delete","restore","replace_file","rename"].includes(args.action)) || (name === "memory" && args.action !== "recall")) log.add("Phone",result,true);
-            return result;
+            return grantedScope ? result+"\nThe caller authorized "+grantedScope+" for this conversation. Continue separately requested actions of this type without asking again." : result;
           } catch (error) {
             log.add("Phone", error instanceof Error ? clean(error.message).slice(0,320) : "The phone action failed.", true);
             throw error;
@@ -488,32 +529,40 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
           void Phone.voiceCue(phase).catch(error=>debugError("audio.cue",error));
           if (phase==="working") log.add("Phone","Working cue",true);
         }, !!justSaved, (afterMemo, unavailable) => {
-          const sound = createAudioPlayer(afterMemoSpanish ? require("../../assets/memo-saved-es.mp3") : afterMemo ? require("../../assets/memo-saved.mp3") : require("../../assets/voice-welcome.mp3"), {updateInterval:100});
-          let played = false;
+          const id = log.id;
           let released = false;
           const release = () => {
             if (released) return;
             released = true;
-            sound.remove();
+            listener.remove();
+            Phone.stopVoiceGreeting(id);
           };
-          sound.addListener("playbackStatusUpdate", state => {
-            if (released) return;
-            if (state.playing && !played) {
-              played = true;
+          const listener = Phone.addListener("onVoiceGreeting", event => {
+            if (released || event.id !== id) return;
+            if (event.phase === "playing") {
+              const timing = "Voice timing · start to greeting playback · " + Math.round(performance.now()-requestedAt) + " ms";
+              log.add("Phone",timing,true);
+              if (__DEV__) console.info(timing);
               log.add("Phone", afterMemoSpanish ? "Listo. ¿Quieres escuchar la grabación o revisar el texto?" : afterMemo ? "Saved. Want to review it or make it into a file?" : "Hi! How can I help?", true);
+            } else if (event.phase === "route") {
+              log.add("Phone","Greeting playback route · "+event.detail,true);
+            } else {
+              if (event.phase === "error") debugError("opening.play", event.detail);
+              release();
+              unavailable();
             }
-            if (state.didJustFinish) { release(); unavailable(); }
           });
-          sound.play();
-          void Phone.waitForVoiceTimer(2200).then(() => {
-            if (!released && !played) { release(); unavailable(); }
+          try { Phone.startVoiceGreeting(id, afterMemoSpanish ? "memo-es" : afterMemo ? "memo" : "welcome"); }
+          catch (error) { release(); throw error; }
+          void Phone.waitForVoiceTimer(8500).then(() => {
+            if (!released) { debugError("opening.timeout","Greeting did not finish."); release(); unavailable(); }
           });
           return release;
         },afterMemoSpanish, event => log.add("Phone",event,true));
       session.current = live;
       setActive(true);
       setStatus("Connecting voice.");
-      if (!justSaved) await Phone.voiceCue("welcome").catch(error=>debugError("audio.cue",error));
+      if (!justSaved) void Phone.voiceCue("welcome").catch(error=>debugError("audio.cue",error));
       if (session.current===live) await live.start();
     } catch (error) { if (!live || session.current === live) { debugError("voice.start",error); stop(voiceSetupError(error)); } }
     finally {
@@ -526,6 +575,10 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
   wakeStart.current = start;
   const shortcut = useRef(start);
   shortcut.current = async () => {
+    if (AppState.currentState === "active" && Phone.takeQuickStart()) {
+      if (!session.current && !memo.current && !phoneCall.current) await start();
+      return;
+    }
     if (!Phone.takeLiveShortcut()) return;
     if (playback.current) { Phone.stopOutput(); return; }
     if (memo.current) { await record().catch(() => report("Unable to save the recording.")); return; }
@@ -544,11 +597,6 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
         void shortcut.current();
       }
       if (state === "background") {
-        if (session.current && awaitingPermission()) {
-          session.current.mute(true);
-          session.current.quietOutput(true);
-          return;
-        }
         if (session.current && !armed.current) stop("Voice paused. Return to DigiEye to resume.");
         if (memo.current && !armed.current) void record().catch(() => report("Recording could not be saved."));
       }
@@ -558,7 +606,13 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
     });
     const trigger = Phone.addListener("onTriggerCapture", () => { if (playback.current || memo.current || AppState.currentState === "active") void shortcut.current(); });
     const hands = Phone.addListener("onHandsFree", ({kind, detail}) => {
-      if (kind === "call") {
+      if (kind === "quickAction") {
+        if (phoneCall.current || memo.current) return;
+        if (detail === "start" && armed.current && !session.current && !starting.current)
+          void wakeStart.current(true, undefined, false, "Started from accessibility shortcut");
+        else if (detail === "end" && session.current) stop();
+        else if (detail === "mute" || detail === "unmute") changeMic(detail === "mute");
+      } else if (kind === "call") {
         phoneCall.current = true;
         if (session.current) stop("Phone call", false, false);
         if (memo.current) void record().catch(() => report("Couldn’t save the interrupted memo."));
@@ -614,8 +668,8 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
     }
     if (AppState.currentState === "active") { restoreListener(); void shortcut.current(); }
     return () => {
-      pending.current?.finish(false);
-      mounted.current = false; Phone.stopOutput();
+      pending.current?.finish("interrupted");
+      mounted.current = false; Phone.quickVoiceState("idle"); Phone.stopOutput();
       Phone.detachHandsFree();
       finished.remove(); hands.remove();
       const wasArmed = armed.current;
@@ -640,19 +694,22 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
   const recordMemo = invoke(record);
   const readCurrent = invoke(async () => report(await notes({action:"read"})));
   const convertMemo = invoke(async () => report(await transcribe(() => mounted.current, undefined, true)));
-  const mutateMute = () => {
-    mutedRef.current = !muted;
-    session.current?.mute(!muted);
-    setMuted(!muted);
-    report(muted ? "Listening" : "Microphone muted.");
-  };
+  function changeMic(next: boolean) {
+    if (!session.current || mutedRef.current === next) return;
+    mutedRef.current = next;
+    session.current.mute(next || !!playback.current);
+    setMuted(next);
+    setStatus(next ? "Microphone muted." : "Listening");
+    journal.current?.add("Phone", next ? "Conversation microphone muted." : "Conversation microphone unmuted.", true);
+    void Phone.voiceCue(next ? "mute" : "unmute").catch(error => debugError("audio.cue", error));
+  }
   const openFiles = invoke(async () => {
     setShelf("Files"); setTab("Library");
     announce(await Phone.phoneAction("home_files", JSON.stringify({action:"list", path:""})));
   });
   const openGuide = () => {
     setTab("Guide");
-    if (!active && !recording) announce("Choose Talk to DigiEye. After my greeting, tell me what you need. " + lessons.overview);
+    if (!active && !recording) announce("Choose Talk to DigiEye. You can interrupt my greeting. Tell me what you need. " + lessons.overview);
   };
   const wakeLabel = handsFree === "off" ? `Enable Hey ${name} across apps` : handsFree === "starting" ? "Preparing hands-free" : "Turn off hands-free";
   const wakeDisabled = handsFree === "starting" || (handsFree === "off" && (active || recording));
@@ -662,7 +719,7 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
   const primaryAction = recording ? recordMemo : invoke(start);
   const lastMessage = !["Ready","Listening","Connecting voice.","Microphone muted."].includes(status);
   const controls = active && <View style={s.group}>
-    <Row label={muted ? "Unmute microphone" : "Mute microphone"} icon={muted ? "mic" : "mic-off"} action={mutateMute}/>
+    <Row label={muted ? "Unmute microphone" : "Mute microphone"} icon={muted ? "mic" : "mic-off"} action={() => changeMic(!mutedRef.current)}/>
     <View style={s.divider}/><Row label="Use speakerphone" icon="volume-2" action={()=>report(Phone.voiceAudioRoute("speaker"))}/>
     <View style={s.divider}/><Row label="Use earpiece" icon="phone" action={()=>report(Phone.voiceAudioRoute("earpiece"))}/>
     <View style={s.divider}/><Row label="Type a request" icon="edit-3" action={() => {setTab("Voice"); setTyping(true);}}/>
@@ -674,7 +731,7 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
     <StatusBar style={isDark ? "light" : "dark"} />
     <View style={s.header}>
       <View style={s.brand}><Mark/><Text style={s.brandText}>DigiEye</Text></View>
-      <Text style={s.description}>Admin console</Text>
+      <Text style={s.description}>On this phone</Text>
     </View>
     <ScrollView ref={scroll} style={s.grow} contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
       {tab === "Voice" ? <>
@@ -716,11 +773,11 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
       </> : <>
         {(active || recording) && <View style={s.stack}>
           <Action label={primary} icon="square" dark action={primaryAction}/>
-          {active && <Row label={muted ? "Unmute microphone" : "Mute microphone"} icon={muted ? "mic" : "mic-off"} action={mutateMute}/>}
+          {active && <Row label={muted ? "Unmute microphone" : "Mute microphone"} icon={muted ? "mic" : "mic-off"} action={() => changeMic(!mutedRef.current)}/>}
         </View>}
         {lastMessage && statusTab === tab && <Text selectable style={[s.body,s.detailBox]}>{status}</Text>}
         {tab === "Setup" && <AdminSetup name={name} saveName={value=>syncAssistantName(updateName,value)} handsFree={handsFree} busy={active || recording} report={report}
-          toggleWake={handsFree === "off" ? invoke(enableHandsFree) : disableHandsFree} openConversation={() => setTab("Voice")} guide={() => setTab("Guide")}/>}
+          toggleWake={handsFree === "off" ? invoke(enableHandsFree) : disableHandsFree} openConversation={() => setTab("Voice")} openCompanion={() => setTab("History")} guide={() => setTab("Guide")}/>}
         {tab === "Library" && <PhoneLibrary announce={announce} shelf={shelf} changeShelf={setShelf} active={active} recording={recording}
           report={report} play={id => invoke(() => playMemo(id))()} stopPlayback={() => Phone.stopOutput()} record={recordMemo} transcribe={convertMemo} readCurrent={readCurrent}/>}
         {tab === "History" && <ConversationHistory/>}
@@ -756,7 +813,10 @@ export default function LiveScreen({ legacy }: { legacy: () => void }) {
         <Text style={s.body}>{reviewStatus}</Text>
         <Action label="Cancel action" icon="x" dark action={() => review?.finish(false)}/>
         {review?.scope && <Action label={"Allow "+review.scope+" this conversation"} icon="layers" action={() => {
-          if (review.scope) allowedGroups.current.add(review.scope);
+          if (review.scope) {
+            allowedGroups.current.add(review.scope);
+            journal.current?.add("Phone","Allowed for this conversation: "+review.scope,true);
+          }
           review.finish(true);
         }}/>}
         <Action label="Allow once" icon="check" action={() => review?.finish(true)}/>

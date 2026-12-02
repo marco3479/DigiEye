@@ -1,0 +1,28 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECEIVE_SMS"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+    <application>
+        <activity android:name="com.digieye.accessibility.FixtureCallActivity" android:exported="false"
+            android:showWhenLocked="true" android:turnScreenOn="true"/>
+        <receiver android:name="com.digieye.accessibility.FixtureCallReceiver" android:exported="true"/>
+        <!-- Only the disposable AVD uses this SMS role holder. Android checks all four intent filters. -->
+        <receiver android:name="com.digieye.accessibility.FixtureSmsReceiver" android:exported="true" android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter><action android:name="android.provider.Telephony.SMS_DELIVER"/></intent-filter>
+        </receiver>
+        <receiver android:name="com.digieye.accessibility.FixtureMmsReceiver" android:exported="true" android:permission="android.permission.BROADCAST_WAP_PUSH">
+            <intent-filter><action android:name="android.provider.Telephony.WAP_PUSH_DELIVER"/><data android:mimeType="application/vnd.wap.mms-message"/></intent-filter>
+        </receiver>
+        <service android:name="com.digieye.accessibility.FixtureReplyService" android:exported="true" android:permission="android.permission.SEND_RESPOND_VIA_MESSAGE">
+            <intent-filter><action android:name="android.intent.action.RESPOND_VIA_MESSAGE"/><category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="smsto"/><data android:scheme="sms"/><data android:scheme="mmsto"/><data android:scheme="mms"/>
+            </intent-filter>
+        </service>
+        <activity android:name="android.app.Activity" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.SENDTO"/><category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="smsto"/><data android:scheme="sms"/><data android:scheme="mmsto"/><data android:scheme="mms"/>
+            </intent-filter>
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+    </application>
+</manifest>

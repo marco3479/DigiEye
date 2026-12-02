@@ -1,6 +1,6 @@
 {
   "name": "digieye",
-  "version": "1.0.6",
+  "version": "1.0.21",
   "main": "index.ts",
   "scripts": {
     "test": "node --test scripts/*.test.cjs scripts/*.test.mjs",

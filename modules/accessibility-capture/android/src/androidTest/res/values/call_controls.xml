@@ -1,0 +1,4 @@
+<resources>
+    <item name="tap_accept_button" type="id"/>
+    <item name="tap_decline_button" type="id"/>
+</resources>

@@ -53,7 +53,7 @@ class PhoneAdapter(private val context: Context, private val contactsAdapter: Co
     private val permissionHelper = PermissionHelper(context)
     private var telephonyManager: TelephonyManager? = null
     private var callStateListener: PhoneStateListener? = null
-    private val liveOutput = com.digieye.accessibility.VoiceOutput()
+    private val liveOutput = com.digieye.accessibility.VoiceOutput(appContext, android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
     private val livePhone by lazy { com.digieye.accessibility.LivePhone(appContext) }
     private var tts: TextToSpeech? = null
     @Volatile
@@ -66,6 +66,10 @@ class PhoneAdapter(private val context: Context, private val contactsAdapter: Co
     private var pendingAnnouncementId: String? = null
     @Volatile
     private var pendingAnnouncementCallback: (() -> Unit)? = null
+
+    // Telecom also reports self-managed WhatsApp calls. Let their notification own the speech.
+    internal var shouldAnnouncePhoneRing: () -> Boolean = { true }
+    internal fun stopPhoneAnnouncement() = liveOutput.stop()
 
     var onIncomingCallWillAnnounce: ((IncomingCallInfo) -> Unit)? = null
     var onIncomingCallAnnouncementComplete: ((IncomingCallInfo) -> Unit)? = null
@@ -115,7 +119,7 @@ class PhoneAdapter(private val context: Context, private val contactsAdapter: Co
     }
 
     private fun placeCall(number: String) {
-        context.startActivity(outgoingCall(context,number))
+        placeOutgoingCall(number, dial = carrierDialer(context))
     }
 
     fun destroy() {
@@ -132,12 +136,8 @@ class PhoneAdapter(private val context: Context, private val contactsAdapter: Co
     fun answerCall(): String {
         return try {
             val telecomManager = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                telecomManager.acceptRingingCall()
-            } else {
-                @Suppress("DEPRECATION")
-                telecomManager.acceptRingingCall()
-            }
+            @Suppress("DEPRECATION")
+            telecomManager.acceptRingingCall()
             "Answering the call."
         } catch (e: Exception) {
             Log.e(TAG, "Error answering call: ${e.message}", e)
@@ -148,13 +148,8 @@ class PhoneAdapter(private val context: Context, private val contactsAdapter: Co
     fun rejectCall(): String {
         return try {
             val telecomManager = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                telecomManager.endCall()
-            } else {
-                @Suppress("DEPRECATION")
-                telecomManager.endCall()
-            }
-            "Call rejected."
+            @Suppress("DEPRECATION")
+            if (telecomManager.endCall()) "Call rejected." else "Sorry, Android did not decline the ringing call."
         } catch (e: Exception) {
             Log.e(TAG, "Error rejecting call: ${e.message}", e)
             "Sorry, I couldn't reject the call."
@@ -363,11 +358,11 @@ class PhoneAdapter(private val context: Context, private val contactsAdapter: Co
         }
         activeIncomingCallKey = callKey
 
-        val prompt = if (handsFreeOwner) "Say answer phone, or decline call." else "Say answer or reject."
+        val prompt = if (handsFreeOwner) "" else " Say answer or reject."
         val announcement = when {
-            !callerName.isNullOrBlank() -> "Incoming call from $callerName. $prompt"
-            !normalizedNumber.isNullOrBlank() -> "Incoming call from $normalizedNumber. $prompt"
-            else -> "Incoming call. $prompt"
+            !callerName.isNullOrBlank() -> "Incoming call from $callerName.$prompt"
+            !normalizedNumber.isNullOrBlank() -> "Incoming call from $normalizedNumber.$prompt"
+            else -> "Incoming call.$prompt"
         }
 
         val info = IncomingCallInfo(
@@ -377,23 +372,25 @@ class PhoneAdapter(private val context: Context, private val contactsAdapter: Co
         )
 
         onIncomingCallWillAnnounce?.invoke(info)
-        announceIncomingCall(info)
+        if (!handsFreeOwner || shouldAnnouncePhoneRing()) announceIncomingCall(info)
     }
 
     private fun announceIncomingCall(info: IncomingCallInfo) {
         Thread {
             try {
-                audioCues.playIncomingCallTone()
-                Thread.sleep(120)
+                if (!handsFreeOwner) {
+                    audioCues.playIncomingCallTone()
+                    Thread.sleep(120)
+                }
                 if (handsFreeOwner) {
                     mainHandler.post {
-                        if (lastCallState != TelephonyManager.CALL_STATE_RINGING) return@post
+                        if (lastCallState != TelephonyManager.CALL_STATE_RINGING || !shouldAnnouncePhoneRing()) return@post
                         val done = { if (lastCallState == TelephonyManager.CALL_STATE_RINGING) onIncomingCallAnnouncementComplete?.invoke(info); Unit }
                         val names = appContext.getSharedPreferences("live_workspace", Context.MODE_PRIVATE).getBoolean("callerVoiceNames", false)
                         if (names && info.callerName != null) {
-                            val fallback = { liveOutput.clip(appContext, com.digieye.accessibility.R.raw.incoming_call, done) }
-                            liveOutput.say(false, null, done, fallback) { livePhone.speech(info.announcement) }
-                        } else liveOutput.clip(appContext, com.digieye.accessibility.R.raw.incoming_call, done)
+                            val fallback = { liveOutput.clip(appContext, com.digieye.accessibility.R.raw.incoming_ring, done) }
+                            liveOutput.say(null, done, fallback) { livePhone.speech(info.announcement) }
+                        } else liveOutput.clip(appContext, com.digieye.accessibility.R.raw.incoming_ring, done)
                     }
                     return@Thread
                 }
@@ -408,6 +405,8 @@ class PhoneAdapter(private val context: Context, private val contactsAdapter: Co
                 pendingAnnouncementCallback = { onIncomingCallAnnouncementComplete?.invoke(info) }
                 mainHandler.post {
                     if (lastCallState != TelephonyManager.CALL_STATE_RINGING || pendingAnnouncementId != utteranceId) return@post
+                    tts?.setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
                     tts?.speak(info.announcement, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
                 }
             } catch (e: Exception) {

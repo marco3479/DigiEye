@@ -20,7 +20,11 @@ private fun submitSms(number: String, message: String) {
     sms.sendMultipartTextMessage(number, null, sms.divideMessage(message), null, null)
 }
 
-class LivePhone(private val context: Context, private val sendSms: (String, String) -> Unit = ::submitSms) {
+class LivePhone(
+    private val context: Context,
+    private val dial: (Uri, android.os.Bundle) -> Unit = com.digieye.adapters.carrierDialer(context),
+    private val sendSms: (String, String) -> Unit = ::submitSms
+) {
     private val memoryStore = lazy { PersonalMemory(context) }
     private val memories by memoryStore
     fun closeMemory() { if (memoryStore.isInitialized()) memories.close() }
@@ -97,12 +101,15 @@ class LivePhone(private val context: Context, private val sendSms: (String, Stri
             val spanish = try { OfflineWake.load(context,true) } catch (error:Exception) { english.close(); throw error }
             val next = SpokenMemo(file,english,spanish,onFinish,OfflineWake.name(context))
             next.start {
-                val cue = android.media.MediaPlayer.create(context, R.raw.memo_ready)
+                val attrs = android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+                val cue = android.media.MediaPlayer.create(context, R.raw.memo_ready, attrs, android.media.AudioManager.AUDIO_SESSION_ID_GENERATE)
                 if (cue != null) {
                     val played = java.util.concurrent.CountDownLatch(1)
                     try {
                         cue.setOnCompletionListener { played.countDown() }
                         cue.setOnErrorListener { _, _, _ -> played.countDown(); true }
+                        if (android.os.Build.VERSION.SDK_INT >= 28) DigiEyeOutput.device(context)?.let { cue.setPreferredDevice(it) }
                         cue.start()
                         played.await((cue.duration + 350).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
                     } finally { cue.release() }
@@ -154,7 +161,10 @@ class LivePhone(private val context: Context, private val sendSms: (String, Stri
         return when (name) {
             "battery" -> DeviceFacts(context).read("battery").toString()
             "device_api" -> DeviceFacts(context).read(args.optString("source","list")).toString()
+            "ringtone_group_prepare" -> ContactRingtones(context).prepareGroup(args).toString()
+            "ringtone_group_apply" -> ContactRingtones(context).applyGroup(args)
             "ringtone_list" -> ContactRingtones(context).list()
+            "ringtone_check" -> ContactRingtones(context).check(args)
             "ringtone_prepare" -> ContactRingtones(context).prepare(args).toString()
             "ringtone_apply" -> ContactRingtones(context).apply(args)
             "memory" -> memories.perform(args)
@@ -331,9 +341,9 @@ class LivePhone(private val context: Context, private val sendSms: (String, Stri
                 val message = args.optString("message")
                 when (args.getString("channel")) {
                     "call" -> {
-                        val call = com.digieye.adapters.outgoingCall(context,number,args.optString("route","auto"))
-                        open(call)
-                        if (call.getBooleanExtra(android.telecom.TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE,false))
+                        val speaker = com.digieye.adapters.placeOutgoingCall(number, args.optString("route","auto"), dial)
+                        HandsFreeService.instance?.outgoingCallDispatched()
+                        if (speaker)
                             "Call requested for $number with speakerphone." else "Call requested for $number with private audio."
                     }
                     "sms" -> {
